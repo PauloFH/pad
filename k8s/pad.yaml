@@ -62,6 +62,64 @@ spec:
   policyName: pad-imagem-propria
   validationActions: [Deny]
 ---
+# A conta do deploy (pad-deploy) só troca a imagem: comando, argumentos, env, volumes e o resto do
+# pod ficam como estão. Sem isso, uma chave roubada rodaria os comandos do próprio pad
+# (ex.: listar usuários) e leria a saída. Política nova leva alguns segundos para valer: teste
+# (kubectl ... --dry-run=server) só depois disso.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pad-deploy-so-imagem
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: pad}
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [deployments]
+  matchConditions:
+    - name: conta-do-deploy
+      expression: "request.userInfo.username == 'system:serviceaccount:pad:pad-deploy'"
+  variables:
+    - {name: novo, expression: "object.spec.template.spec"}
+    - {name: velho, expression: "oldObject.spec.template.spec"}
+  validations:
+    - expression: >-
+        variables.novo.containers.size() == variables.velho.containers.size() &&
+        variables.novo.containers.all(c, variables.velho.containers.exists(o, o.name == c.name &&
+          (has(o.command) ? has(c.command) && o.command == c.command : !has(c.command)) &&
+          (has(o.args) ? has(c.args) && o.args == c.args : !has(c.args)) &&
+          (has(o.env) ? has(c.env) && o.env == c.env : !has(c.env)) &&
+          (has(o.envFrom) ? has(c.envFrom) && o.envFrom == c.envFrom : !has(c.envFrom)) &&
+          (has(o.volumeMounts) ? has(c.volumeMounts) && o.volumeMounts == c.volumeMounts : !has(c.volumeMounts)) &&
+          (has(o.securityContext) ? has(c.securityContext) && o.securityContext == c.securityContext : !has(c.securityContext)) &&
+          (has(o.resources) ? has(c.resources) && o.resources == c.resources : !has(c.resources)) &&
+          (has(o.ports) ? has(c.ports) && o.ports == c.ports : !has(c.ports)) &&
+          (has(o.workingDir) ? has(c.workingDir) && o.workingDir == c.workingDir : !has(c.workingDir))))
+      message: "a conta do deploy só troca a imagem do pad"
+    - expression: >-
+        (has(variables.velho.initContainers) ? has(variables.novo.initContainers) && variables.velho.initContainers == variables.novo.initContainers : !has(variables.novo.initContainers)) &&
+        (has(variables.velho.volumes) ? has(variables.novo.volumes) && variables.velho.volumes == variables.novo.volumes : !has(variables.novo.volumes)) &&
+        (has(variables.velho.securityContext) ? has(variables.novo.securityContext) && variables.velho.securityContext == variables.novo.securityContext : !has(variables.novo.securityContext)) &&
+        (has(variables.velho.serviceAccountName) ? has(variables.novo.serviceAccountName) && variables.velho.serviceAccountName == variables.novo.serviceAccountName : !has(variables.novo.serviceAccountName)) &&
+        (has(variables.velho.automountServiceAccountToken) ? has(variables.novo.automountServiceAccountToken) && variables.velho.automountServiceAccountToken == variables.novo.automountServiceAccountToken : !has(variables.novo.automountServiceAccountToken)) &&
+        (has(variables.velho.nodeSelector) ? has(variables.novo.nodeSelector) && variables.velho.nodeSelector == variables.novo.nodeSelector : !has(variables.novo.nodeSelector)) &&
+        (has(variables.velho.tolerations) ? has(variables.novo.tolerations) && variables.velho.tolerations == variables.novo.tolerations : !has(variables.novo.tolerations)) &&
+        (has(variables.velho.hostAliases) ? has(variables.novo.hostAliases) && variables.velho.hostAliases == variables.novo.hostAliases : !has(variables.novo.hostAliases)) &&
+        object.spec.template.metadata == oldObject.spec.template.metadata
+      message: "a conta do deploy não muda o pod, só a imagem"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pad-deploy-so-imagem
+spec:
+  policyName: pad-deploy-so-imagem
+  validationActions: [Deny]
+---
 # Os dados continuam em /srv/pad na vpsarm, agora como volume persistente: o pod não precisa
 # montar pasta do host (o que o Pod Security "restricted" proíbe). Retain: apagar o PVC não apaga nada.
 apiVersion: v1
