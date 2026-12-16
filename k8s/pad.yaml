@@ -33,6 +33,11 @@ spec:
         apiVersions: [v1]
         operations: [CREATE, UPDATE]
         resources: [pods]
+  # A exceção: o pod temporário do desafio HTTP do Let's Encrypt, que o cert-manager cria aqui para
+  # renovar o certificado do pad (pad-tls). Só a conta do cert-manager, e só Pods.
+  matchConditions:
+    - name: fora-o-desafio-do-cert-manager
+      expression: "!(object.kind == 'Pod' && request.userInfo.username == 'system:serviceaccount:cert-manager:cert-manager')"
   variables:
     - name: spec
       expression: "object.kind == 'Pod' ? object.spec : object.spec.template.spec"
