@@ -1,0 +1,182 @@
+# O pad no cluster k3s. Aplicar uma vez (e a cada mudança aqui) com:
+#   sudo k3s kubectl apply -f k8s/pad.yaml
+# O deploy.sh só troca a imagem: ele não reaplica este arquivo.
+#
+# A conta do deploy pode alterar o Deployment (k8s/deploy-rbac.yaml). Para que uma chave roubada
+# não vire acesso à VPS, o namespace recusa pods privilegiados, com pasta do host ou como root
+# (Pod Security "restricted"), e a política pad-imagem-propria só aceita imagens do próprio pad.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pad
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pad-imagem-propria
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: pad}
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [deployments, replicasets]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  variables:
+    - name: spec
+      expression: "object.kind == 'Pod' ? object.spec : object.spec.template.spec"
+  validations:
+    - expression: >-
+        variables.spec.containers.all(c, c.image.startsWith('ghcr.io/paulofh/pad:')) &&
+        (!has(variables.spec.initContainers) || variables.spec.initContainers.all(c, c.image.startsWith('ghcr.io/paulofh/pad:')))
+      message: "no namespace pad só roda imagem ghcr.io/paulofh/pad"
+    # O Pod Security só barra o pod: sem estas regras, um Deployment alterado seria aceito e
+    # derrubaria o pad (o Recreate tira o pod atual e o novo é recusado). Aqui a mudança nem entra.
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'pad-dados')"
+      message: "no namespace pad o único volume é o pad-dados"
+    - expression: >-
+        !(has(variables.spec.hostNetwork) && variables.spec.hostNetwork) &&
+        !(has(variables.spec.hostPID) && variables.spec.hostPID) &&
+        !(has(variables.spec.hostIPC) && variables.spec.hostIPC)
+      message: "no namespace pad nenhum pod usa a rede ou os processos da VPS"
+    - expression: >-
+        variables.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)
+      message: "no namespace pad nenhum contêiner é privilegiado"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pad-imagem-propria
+spec:
+  policyName: pad-imagem-propria
+  validationActions: [Deny]
+---
+# Os dados continuam em /srv/pad na vpsarm, agora como volume persistente: o pod não precisa
+# montar pasta do host (o que o Pod Security "restricted" proíbe). Retain: apagar o PVC não apaga nada.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pad-dados
+spec:
+  capacity: {storage: 5Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: {namespace: pad, name: pad-dados}
+  local: {path: /srv/pad}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [vpsarm]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pad-dados
+  namespace: pad
+spec:
+  storageClassName: ""
+  volumeName: pad-dados
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 5Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pad
+  namespace: pad
+  labels: {app: pad}
+spec:
+  replicas: 1
+  # SQLite: nunca dois processos no mesmo banco, nem por um instante na troca de versão
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: pad}
+  template:
+    metadata:
+      labels: {app: pad}
+    spec:
+      # A imagem roda em arm64 e amd64, mas os dados ficam no disco da vpsarm (/srv/pad):
+      # em outro nó o pad subiria com o banco vazio. Só sai daqui com armazenamento compartilhado.
+      nodeSelector:
+        kubernetes.io/hostname: vpsarm
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: pad
+          image: ghcr.io/paulofh/pad:main # o deploy.sh fixa o commit
+          env:
+            - {name: TZ, value: America/Sao_Paulo}
+            # abaixo do limite de memória: o coletor do Go não conhece o teto do contêiner
+            - {name: GOMEMLIMIT, value: 900MiB}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /_login, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            # o teto fica aqui: um abuso derruba só o pad, não o resto da VPS
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: dados, mountPath: /data}
+      volumes:
+        - name: dados
+          persistentVolumeClaim: {claimName: pad-dados}
+---
+# IP fixo: a ponte do Traefik (compose.ponte.yaml) aponta para ele.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pad
+  namespace: pad
+spec:
+  type: ClusterIP
+  clusterIP: 10.43.100.10
+  selector: {app: pad}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+# O pad confia no X-Real-Ip que recebe (limites de login por IP): só o caminho do proxy fala com ele.
+# A ponte vem da rede Docker do Traefik (pathoplay_default, 172.18.0.0/16) e as sondas do kubelet
+# da própria vpsarm (10.42.0.1); pods de outros namespaces e de outros nós ficam de fora.
+# Contêineres da rede pathoplay_default continuam alcançando o pad, como já alcançavam antes do k3s.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pad-so-pelo-proxy
+  namespace: pad
+spec:
+  podSelector: {matchLabels: {app: pad}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock: {cidr: 10.42.0.1/32}
+        - ipBlock: {cidr: 172.18.0.0/16}
+      ports:
+        - {port: 8080, protocol: TCP}

@@ -41,7 +41,7 @@ conferir)
 		sleep 3
 	done
 	echo "status $code"
-	docker logs --tail 20 pad-pad-1
+	kubectl --kubeconfig "$HOME/.kube/pad-deploy.yaml" -n pad logs deploy/pad --tail 20
 	exit 1
 	;;
 *)

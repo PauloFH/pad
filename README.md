@@ -82,17 +82,19 @@ O HTML, o CSS, o JS e o JSON saem em gzip, e o JS e o CSS vêm com `?v=<hash>` n
 `/_privacidade` e `/_termos` (templates `privacidade` e `termos` no `templates.html`) descrevem o que o código coleta, guarda e por quanto tempo, e saem linkados na barra de status, no login e no criar conta. Ao mudar o que se coleta (tabela nova, log, cookie, chave no localStorage, terceiro) ou a retenção (backups, rotação de log), mude o texto e a data deles. Quem tem conta se apaga sozinho em **apagar conta** (`/_conta/apagar`, pede a senha). Um pedido por e-mail de quem não consegue entrar se atende com o pad parado, porque o servidor guarda na memória os documentos abertos e não veria a exclusão:
 
 ```sh
-docker compose -f compose.yaml -f compose.traefik.yaml stop
-docker compose -f compose.yaml -f compose.traefik.yaml run --rm pad apagar-tudo NOME  # o ENTRYPOINT já é /pad; pede o nome de novo
-docker compose -f compose.yaml -f compose.traefik.yaml start
+sudo k3s kubectl -n pad scale deploy/pad --replicas=0
+sudo k3s kubectl -n pad wait --for=delete pod -l app=pad --timeout=120s
+docker run --rm -it --network none -u 65534:65534 -v /srv/pad:/data ghcr.io/paulofh/pad:main apagar-tudo NOME  # o ENTRYPOINT já é /pad; pede o nome de novo
+sudo k3s kubectl -n pad scale deploy/pad --replicas=1
 ```
 
-Os dois caminhos apagam a conta, os documentos e, em cascata, sessões, compartilhamentos, participação em grupos, convites, máquinas e conversas. O servidor segura o `pad.lock` da pasta de dados enquanto roda, e o `apagar-tudo` recusa se ele estiver preso: esquecer o `stop` não apaga nada por baixo do pad no ar. Se a remoção da pasta `docs/<nome>/` falhar depois de a conta sair, o log diz o caminho para apagar à mão. Os 7 backups em `~/pad-backups` guardam os dados até saírem da rotação. O proxy (Traefik da stack pathoplay) roda sem `--accesslog`: se isso mudar, a política precisa dizer que ele registra IPs.
+Os dois caminhos apagam a conta, os documentos e, em cascata, sessões, compartilhamentos, participação em grupos, convites, máquinas e conversas. O servidor segura o `pad.lock` da pasta de dados enquanto roda, e o `apagar-tudo` recusa se ele estiver preso: esquecer o `stop` não apaga nada por baixo do pad no ar. Se a remoção da pasta `docs/<nome>/` falhar depois de a conta sair, o log diz o caminho para apagar à mão. Os 7 backups em `~/pad-backups` guardam os dados até saírem da rotação. O proxy (Traefik da stack pathoplay) roda sem `--accesslog`, e a ponte até o cluster (`ponte/haproxy.cfg`) não tem `log`: se isso mudar, a política precisa dizer que eles registram IPs.
 
 ## Administrar
 
 ```sh
-docker compose exec pad /pad <comando>
+docker compose exec pad /pad <comando>                     # local, com o compose.yaml
+sudo k3s kubectl -n pad exec deploy/pad -- /pad <comando>  # na vpsarm
 ```
 
 | comando | o que faz |
@@ -113,16 +115,32 @@ A chave SSH do CI fica no Environment e é restrita no `authorized_keys` da VPS 
 
 O `~/pad-deploy-ssh.sh` da VPS é uma cópia do `deploy-ssh.sh` e não é atualizado pelo deploy, de propósito: ao mudar o arquivo aqui, copie-o de novo à mão. Para criar ou trocar a chave, use o `instalar-chave-deploy.sh`, que não remove a anterior.
 
+### No cluster k3s
+
+O pad roda no k3s (`k8s/pad.yaml`). O job `imagem` do CI publica `ghcr.io/paulofh/pad:<commit>` para amd64 e arm64, e o `deploy.sh` confere que as duas existem antes de parar qualquer coisa. A imagem roda em qualquer nó, mas o pod fica preso à vpsarm (`nodeSelector`), porque o SQLite mora no disco dela, em `/srv/pad`: só sai de lá com armazenamento compartilhado entre os nós.
+
+O HTTPS continua no Traefik da stack pathoplay, que só enxerga contêineres Docker. A ponte (`compose.ponte.yaml`, um HAProxy em modo TCP) leva as regras do pad e repassa cada conexão, WebSocket incluído, ao Service do pad no IP fixo `10.43.100.10`.
+
+Preparação, uma vez na vpsarm (o deploy não reaplica estes arquivos; ao mudá-los aqui, aplique de novo):
+
+```sh
+sudo k3s kubectl apply -f k8s/pad.yaml -f k8s/deploy-rbac.yaml
+sh k8s/kubeconfig-deploy.sh # ~/.kube/pad-deploy.yaml: a conta do deploy só mexe no Deployment do pad
+```
+
+A rotação de log que a política de privacidade promete (até 30 MB) vem do kubelet da vpsarm: `container-log-max-size=10Mi` e `container-log-max-files=3` em `/etc/rancher/k3s/config.yaml`.
+
 ## Backup
 
-Na vpsarm os dados ficam em `/srv/pad` (fora dos volumes do Docker, para nenhuma limpeza alcançá-los). Cada deploy (`deploy.sh`) para o serviço, grava `~/pad-backups/pad-<data>.tgz` sem a área `/publico` e guarda os 7 últimos; a saída fica em `~/pad-deploy.log`. Se o backup falhar ou vier sem o banco, a versão atual volta ao ar e o deploy para. Os arquivos têm os documentos privados e os hashes de senha: guarde uma cópia fora da VPS, com o mesmo cuidado.
+Na vpsarm os dados ficam em `/srv/pad` (fora dos volumes do Docker e do cluster, para nenhuma limpeza alcançá-los). Cada deploy (`deploy.sh`) para o serviço, grava `~/pad-backups/pad-<data>.tgz` sem a área `/publico` e guarda os 7 últimos; a saída fica em `~/pad-deploy.log`. Se o backup falhar ou vier sem o banco, a versão atual volta ao ar e o deploy para. Os arquivos têm os documentos privados e os hashes de senha: guarde uma cópia fora da VPS, com o mesmo cuidado.
 
 Para um backup fora do deploy, pare o serviço antes, para o SQLite não ser copiado no meio de uma escrita:
 
 ```sh
-docker compose -f compose.yaml -f compose.traefik.yaml stop
+sudo k3s kubectl -n pad scale deploy/pad --replicas=0
+sudo k3s kubectl -n pad wait --for=delete pod -l app=pad --timeout=120s
 sudo tar czf pad-backup.tgz -C /srv/pad .
-docker compose -f compose.yaml -f compose.traefik.yaml start
+sudo k3s kubectl -n pad scale deploy/pad --replicas=1
 ```
 
 Para restaurar, com o serviço parado, extraia numa pasta vazia: extrair por cima deixaria documentos criados depois do backup e um `pad.db-wal` que não combina com o banco. O backup não traz o `/publico`; devolva a pasta antiga se quiser mantê-lo.
