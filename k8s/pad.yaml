@@ -33,6 +33,11 @@ spec:
         apiVersions: [v1]
         operations: [CREATE, UPDATE]
         resources: [pods]
+  # A exceção: o pod temporário do desafio HTTP do Let's Encrypt, que o cert-manager cria aqui para
+  # renovar o certificado do pad (pad-tls). Só a conta do cert-manager, e só Pods.
+  matchConditions:
+    - name: fora-o-desafio-do-cert-manager
+      expression: "!(object.kind == 'Pod' && request.userInfo.username == 'system:serviceaccount:cert-manager:cert-manager')"
   variables:
     - name: spec
       expression: "object.kind == 'Pod' ? object.spec : object.spec.template.spec"
@@ -282,9 +287,10 @@ spec:
     - {name: http, port: 80, targetPort: http}
 ---
 # O pad confia no X-Real-Ip que recebe (limites de login por IP): só o caminho do proxy fala com ele.
-# A ponte vem da rede Docker do Traefik (pathoplay_default, 172.18.0.0/16) e as sondas do kubelet
-# da própria vpsarm (10.42.0.1); pods de outros namespaces e de outros nós ficam de fora.
-# Contêineres da rede pathoplay_default continuam alcançando o pad, como já alcançavam antes do k3s.
+# Entra pelo Traefik do cluster (namespace entrada, na conta2-arm) e pelas sondas do kubelet da
+# própria vpsarm (10.42.0.1); pods de outros namespaces e de outros nós ficam de fora.
+# A ponte antiga (rede Docker do Traefik do pathoplay, 172.18.0.0/16) segue liberada até o DNS do
+# pad apontar para a entrada nova; depois ela sai.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -295,6 +301,8 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: entrada}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: traefik}}
         - ipBlock: {cidr: 10.42.0.1/32}
         - ipBlock: {cidr: 172.18.0.0/16}
       ports:
