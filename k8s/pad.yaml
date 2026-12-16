@@ -64,7 +64,8 @@ spec:
 ---
 # A conta do deploy (pad-deploy) só troca a imagem. Todo o resto do Deployment, do template, do pod e de
 # cada contêiner (comando, env, sondas, lifecycle, terminationMessage*, réplicas, estratégia, tempo de
-# encerramento...) tem de ficar igual. Escalar continua liberado: é o subrecurso /scale, fora desta regra.
+# encerramento...) e os metadados do próprio Deployment (rótulos, anotações, finalizers) têm de ficar
+# iguais. O subrecurso /scale fica fora desta regra: escalar depende só do RBAC da conta.
 # Gerado por gerar-vap.py (infra-k3s). Uma política nova leva alguns segundos para valer.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -111,7 +112,8 @@ spec:
           (has(o.securityContext) ? has(c.securityContext) && o.securityContext == c.securityContext : !has(c.securityContext)) &&
           (has(o.stdin) ? has(c.stdin) && o.stdin == c.stdin : !has(c.stdin)) &&
           (has(o.stdinOnce) ? has(c.stdinOnce) && o.stdinOnce == c.stdinOnce : !has(c.stdinOnce)) &&
-          (has(o.tty) ? has(c.tty) && o.tty == c.tty : !has(c.tty))))
+          (has(o.tty) ? has(c.tty) && o.tty == c.tty : !has(c.tty)) &&
+          (has(o.restartPolicyRules) ? has(c.restartPolicyRules) && o.restartPolicyRules == c.restartPolicyRules : !has(c.restartPolicyRules))))
       message: "a conta do deploy só troca a imagem do pad"
     - expression: >-
         (has(variables.velho.volumes) ? has(variables.novo.volumes) && variables.velho.volumes == variables.novo.volumes : !has(variables.novo.volumes)) &&
@@ -164,6 +166,12 @@ spec:
         (has(oldObject.spec.progressDeadlineSeconds) ? has(object.spec.progressDeadlineSeconds) && oldObject.spec.progressDeadlineSeconds == object.spec.progressDeadlineSeconds : !has(object.spec.progressDeadlineSeconds)) &&
         object.spec.template.metadata == oldObject.spec.template.metadata
       message: "a conta do deploy não muda réplicas, estratégia nem o resto do Deployment"
+    - expression: >-
+        (has(oldObject.metadata.labels) ? has(object.metadata.labels) && oldObject.metadata.labels == object.metadata.labels : !has(object.metadata.labels)) &&
+        (has(oldObject.metadata.annotations) ? has(object.metadata.annotations) && oldObject.metadata.annotations == object.metadata.annotations : !has(object.metadata.annotations)) &&
+        (has(oldObject.metadata.finalizers) ? has(object.metadata.finalizers) && oldObject.metadata.finalizers == object.metadata.finalizers : !has(object.metadata.finalizers)) &&
+        (has(oldObject.metadata.ownerReferences) ? has(object.metadata.ownerReferences) && oldObject.metadata.ownerReferences == object.metadata.ownerReferences : !has(object.metadata.ownerReferences))
+      message: "a conta do deploy não muda rótulos, anotações nem finalizers do Deployment"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
