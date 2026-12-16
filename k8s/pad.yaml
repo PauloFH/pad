@@ -1,0 +1,78 @@
+# O pad no cluster k3s. Aplicar uma vez (e a cada mudança aqui) com:
+#   sudo k3s kubectl apply -f k8s/pad.yaml
+# O deploy.sh só troca a imagem: ele não reaplica este arquivo.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pad
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pad
+  namespace: pad
+  labels: {app: pad}
+spec:
+  replicas: 1
+  # SQLite: nunca dois processos no mesmo banco, nem por um instante na troca de versão
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: pad}
+  template:
+    metadata:
+      labels: {app: pad}
+    spec:
+      # A imagem roda em arm64 e amd64, mas os dados ficam no disco da vpsarm (/srv/pad):
+      # em outro nó o pad subiria com o banco vazio. Só sai daqui com armazenamento compartilhado.
+      nodeSelector:
+        kubernetes.io/hostname: vpsarm
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: pad
+          image: ghcr.io/paulofh/pad:main # o deploy.sh fixa o commit
+          env:
+            - {name: TZ, value: America/Sao_Paulo}
+            # abaixo do limite de memória: o coletor do Go não conhece o teto do contêiner
+            - {name: GOMEMLIMIT, value: 900MiB}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /_login, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            # o teto fica aqui: um abuso derruba só o pad, não o resto da VPS
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: dados, mountPath: /data}
+      volumes:
+        # pasta comum da VPS: nenhuma limpeza do cluster ou do Docker alcança
+        - name: dados
+          hostPath: {path: /srv/pad, type: Directory}
+---
+# IP fixo: a ponte do Traefik (compose.ponte.yaml) aponta para ele.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pad
+  namespace: pad
+spec:
+  type: ClusterIP
+  clusterIP: 10.43.100.10
+  selector: {app: pad}
+  ports:
+    - {name: http, port: 80, targetPort: http}

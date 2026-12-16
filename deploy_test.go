@@ -11,25 +11,46 @@ import (
 	"time"
 )
 
-// deploy.sh com um docker falso: o que importa é a ordem e nunca deixar o serviço parado.
+// deploy.sh com docker e kubectl falsos: o que importa é a ordem e nunca deixar o serviço parado.
 func TestDeployScript(t *testing.T) {
-	const falso = `#!/bin/sh
-echo "$*" >>"$LOG"
+	const docker = `#!/bin/sh
+echo "docker $*" >>"$LOG"
 case "$*" in
-*"build --pull"*) [ -z "${FALHA_BUILD:-}" ] || exit 1 ;;
-*" stop") [ -z "${FALHA_STOP:-}" ] || exit 1 ;;
-*" up -d") [ -z "${FALHA_UP:-}" ] || exit 1 ;;
-*"run --rm"*)
+"manifest inspect"*)
+	[ -z "${FALHA_IMAGEM:-}" ] || exit 1
+	echo '{"manifests": [{"platform": {"architecture": "amd64", "os": "linux"}},'
+	[ -n "${SEM_ARM:-}" ] || echo '{"platform": {"architecture": "arm64", "os": "linux"}},'
+	echo '{"platform": {"architecture": "unknown", "os": "unknown"}}]}'
+	;;
+"compose"*) [ -z "${FALHA_PONTE:-}" ] || exit 1 ;;
+"run --rm"*)
 	[ -z "${FALHA_BACKUP:-}" ] || exit 1
 	[ -z "${SINAL:-}" ] || { kill -TERM "$PPID"; exit 0; }
 	tar czf - -C "$DADOS_FALSOS" .
 	;;
 esac
 `
+	// guarda a imagem em uso num arquivo, para o rollout falhar só com a versão nova
+	const kubectl = `#!/bin/sh
+echo "kubectl $*" >>"$LOG"
+case "$*" in
+*"get deploy pad"*) cat "$ESTADO" ;;
+*"get pods"*) ;;
+*"set image"*) for a; do u=$a; done; echo "${u#pad=}" >"$ESTADO" ;;
+*"--replicas=0") [ -z "${FALHA_STOP:-}" ] || exit 1 ;;
+*"rollout status"*) [ -z "${FALHA_UP:-}" ] || ! grep -q :novo "$ESTADO" || exit 1 ;;
+esac
+`
 	rodar := func(t *testing.T, env ...string) (log, backups string, err error) {
 		t.Helper()
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(falso), 0o755); err != nil {
+		for nome, corpo := range map[string]string{"docker": docker, "kubectl": kubectl} {
+			if err := os.WriteFile(filepath.Join(dir, nome), []byte(corpo), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		estado := filepath.Join(dir, "estado")
+		if err := os.WriteFile(estado, []byte("ghcr.io/paulofh/pad:antigo"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		backups = filepath.Join(dir, "backups")
@@ -67,7 +88,8 @@ esac
 		}
 		logPath := filepath.Join(dir, "log")
 		cmd := exec.Command("sh", "deploy.sh")
-		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "LOG="+logPath, "PAD_BACKUPS="+backups, "DADOS_FALSOS="+dados)
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "LOG="+logPath, "ESTADO="+estado,
+			"PAD_BACKUPS="+backups, "DADOS_FALSOS="+dados, "PAD_SHA=novo", "PAD_KUBECONFIG="+filepath.Join(dir, "kubeconfig"))
 		for _, e := range env {
 			if e == "BACKUP_VAZIO=1" {
 				e = "DADOS_FALSOS=" + vazio
@@ -97,14 +119,20 @@ esac
 			t.Fatalf("mexeu nos backups: %d, %v", len(ms), ms)
 		}
 	}
+	const (
+		parar = "scale deploy/pad --replicas=0"
+		nova  = "set image deploy/pad pad=ghcr.io/paulofh/pad:novo"
+		atual = "set image deploy/pad pad=ghcr.io/paulofh/pad:antigo"
+		subir = "scale deploy/pad --replicas=1"
+	)
 
 	t.Run("caminho normal", func(t *testing.T) {
 		log, backups, err := rodar(t)
 		if err != nil {
 			t.Fatal(err, log)
 		}
-		ordem(t, log, "build --pull", "pull alpine:3", "stop", "run --rm --network none", "up -d")
-		if strings.Contains(log, " start") {
+		ordem(t, log, "manifest inspect ghcr.io/paulofh/pad:novo", "pull alpine:3", "compose -p pad-ponte", parar, "run --rm --network none", nova, subir, "rollout status")
+		if strings.Contains(log, atual) {
 			t.Fatalf("acionou a recuperação sem precisar:\n%s", log)
 		}
 		ms, _ := filepath.Glob(filepath.Join(backups, "pad-*.tgz"))
@@ -125,19 +153,27 @@ esac
 			t.Fatal("o deploy devia recusar")
 		}
 		if log != "" {
-			t.Fatalf("chamou o docker:\n%s", log)
+			t.Fatalf("chamou docker ou kubectl:\n%s", log)
 		}
 	})
 
-	t.Run("build falha: nem para o serviço", func(t *testing.T) {
-		log, _, err := rodar(t, "FALHA_BUILD=1")
-		if err == nil {
-			t.Fatal("o deploy devia falhar")
-		}
-		if strings.Contains(log, "stop") || strings.Contains(log, "up -d") || strings.Contains(log, " start") {
-			t.Fatalf("mexeu no serviço:\n%s", log)
-		}
-	})
+	// antes da parada: o serviço nem é tocado
+	for nome, env := range map[string]string{
+		"imagem não publicada": "FALHA_IMAGEM=1",
+		"imagem sem arm64":     "SEM_ARM=1",
+		"ponte não sobe":       "FALHA_PONTE=1",
+	} {
+		t.Run(nome+": nem para o serviço", func(t *testing.T) {
+			log, backups, err := rodar(t, env)
+			if err == nil {
+				t.Fatal("o deploy devia falhar")
+			}
+			if strings.Contains(log, "scale") || strings.Contains(log, "set image") {
+				t.Fatalf("mexeu no serviço:\n%s", log)
+			}
+			soAntigos(t, backups)
+		})
+	}
 
 	// em todos estes, o serviço já pode estar parado: a versão atual tem de voltar, e a nova não sobe sem backup
 	for nome, env := range map[string]string{
@@ -151,20 +187,20 @@ esac
 			if err == nil {
 				t.Fatal("o deploy devia falhar")
 			}
-			ordem(t, log, "stop", " start")
-			if strings.Contains(log, "up -d") {
+			ordem(t, log, parar, atual, subir)
+			if strings.Contains(log, nova) {
 				t.Fatalf("subiu a versão nova sem backup:\n%s", log)
 			}
 			soAntigos(t, backups)
 		})
 	}
 
-	t.Run("up falha: tenta de novo e cai para a versão atual", func(t *testing.T) {
+	t.Run("nova não sobe: tenta de novo e cai para a versão atual", func(t *testing.T) {
 		log, backups, err := rodar(t, "FALHA_UP=1")
 		if err == nil {
 			t.Fatal("o deploy devia falhar")
 		}
-		ordem(t, log, "stop", "run --rm", "up -d", "up -d", " start")
+		ordem(t, log, parar, "run --rm", nova, nova, atual, subir, "rollout status")
 		ms, _ := filepath.Glob(filepath.Join(backups, "pad-*"))
 		if len(ms) != 9 { // o backup desta tentativa fica, e a limpeza não rodou
 			t.Fatalf("%d arquivos de backup, queria 9: %v", len(ms), ms)

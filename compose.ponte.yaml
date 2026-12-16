@@ -1,0 +1,29 @@
+# Ponte entre o Traefik da stack pathoplay (Docker) e o pad no cluster k3s.
+# O Traefik só enxerga contêineres: este carrega as regras do pad e repassa a conexão
+# inteira (HTTP e WebSocket, com os cabeçalhos que o Traefik já pôs) para o Service do
+# pad, no IP fixo 10.43.100.10. O deploy.sh mantém no ar:
+#   docker compose -p pad-ponte -f compose.ponte.yaml up -d
+services:
+  ponte:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    mem_limit: 64m
+    read_only: true
+    volumes: ["./ponte/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    networks: [traefik]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: pathoplay_default
+      traefik.http.routers.pad.rule: Host(`pad.pauloholanda.com.br`)
+      traefik.http.routers.pad.entrypoints: websecure
+      traefik.http.routers.pad.tls: "true"
+      traefik.http.routers.pad.tls.certresolver: myresolver
+      traefik.http.services.pad.loadbalancer.server.port: "8080"
+    logging:
+      driver: json-file
+      options: {max-size: 1m, max-file: "2"}
+
+networks:
+  traefik:
+    name: pathoplay_default
+    external: true
