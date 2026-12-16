@@ -62,10 +62,10 @@ spec:
   policyName: pad-imagem-propria
   validationActions: [Deny]
 ---
-# A conta do deploy (pad-deploy) só troca a imagem: comando, argumentos, env, volumes e o resto do
-# pod ficam como estão. Sem isso, uma chave roubada rodaria os comandos do próprio pad
-# (ex.: listar usuários) e leria a saída. Política nova leva alguns segundos para valer: teste
-# (kubectl ... --dry-run=server) só depois disso.
+# A conta do deploy (pad-deploy) só troca a imagem. Todo o resto do Deployment, do template, do pod e de
+# cada contêiner (comando, env, sondas, lifecycle, terminationMessage*, réplicas, estratégia, tempo de
+# encerramento...) tem de ficar igual. Escalar continua liberado: é o subrecurso /scale, fora desta regra.
+# Gerado por gerar-vap.py (infra-k3s). Uma política nova leva alguns segundos para valer.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -92,25 +92,78 @@ spec:
         variables.novo.containers.all(c, variables.velho.containers.exists(o, o.name == c.name &&
           (has(o.command) ? has(c.command) && o.command == c.command : !has(c.command)) &&
           (has(o.args) ? has(c.args) && o.args == c.args : !has(c.args)) &&
-          (has(o.env) ? has(c.env) && o.env == c.env : !has(c.env)) &&
-          (has(o.envFrom) ? has(c.envFrom) && o.envFrom == c.envFrom : !has(c.envFrom)) &&
-          (has(o.volumeMounts) ? has(c.volumeMounts) && o.volumeMounts == c.volumeMounts : !has(c.volumeMounts)) &&
-          (has(o.securityContext) ? has(c.securityContext) && o.securityContext == c.securityContext : !has(c.securityContext)) &&
-          (has(o.resources) ? has(c.resources) && o.resources == c.resources : !has(c.resources)) &&
+          (has(o.workingDir) ? has(c.workingDir) && o.workingDir == c.workingDir : !has(c.workingDir)) &&
           (has(o.ports) ? has(c.ports) && o.ports == c.ports : !has(c.ports)) &&
-          (has(o.workingDir) ? has(c.workingDir) && o.workingDir == c.workingDir : !has(c.workingDir))))
+          (has(o.envFrom) ? has(c.envFrom) && o.envFrom == c.envFrom : !has(c.envFrom)) &&
+          (has(o.env) ? has(c.env) && o.env == c.env : !has(c.env)) &&
+          (has(o.resources) ? has(c.resources) && o.resources == c.resources : !has(c.resources)) &&
+          (has(o.resizePolicy) ? has(c.resizePolicy) && o.resizePolicy == c.resizePolicy : !has(c.resizePolicy)) &&
+          (has(o.restartPolicy) ? has(c.restartPolicy) && o.restartPolicy == c.restartPolicy : !has(c.restartPolicy)) &&
+          (has(o.volumeMounts) ? has(c.volumeMounts) && o.volumeMounts == c.volumeMounts : !has(c.volumeMounts)) &&
+          (has(o.volumeDevices) ? has(c.volumeDevices) && o.volumeDevices == c.volumeDevices : !has(c.volumeDevices)) &&
+          (has(o.livenessProbe) ? has(c.livenessProbe) && o.livenessProbe == c.livenessProbe : !has(c.livenessProbe)) &&
+          (has(o.readinessProbe) ? has(c.readinessProbe) && o.readinessProbe == c.readinessProbe : !has(c.readinessProbe)) &&
+          (has(o.startupProbe) ? has(c.startupProbe) && o.startupProbe == c.startupProbe : !has(c.startupProbe)) &&
+          (has(o.lifecycle) ? has(c.lifecycle) && o.lifecycle == c.lifecycle : !has(c.lifecycle)) &&
+          (has(o.terminationMessagePath) ? has(c.terminationMessagePath) && o.terminationMessagePath == c.terminationMessagePath : !has(c.terminationMessagePath)) &&
+          (has(o.terminationMessagePolicy) ? has(c.terminationMessagePolicy) && o.terminationMessagePolicy == c.terminationMessagePolicy : !has(c.terminationMessagePolicy)) &&
+          (has(o.imagePullPolicy) ? has(c.imagePullPolicy) && o.imagePullPolicy == c.imagePullPolicy : !has(c.imagePullPolicy)) &&
+          (has(o.securityContext) ? has(c.securityContext) && o.securityContext == c.securityContext : !has(c.securityContext)) &&
+          (has(o.stdin) ? has(c.stdin) && o.stdin == c.stdin : !has(c.stdin)) &&
+          (has(o.stdinOnce) ? has(c.stdinOnce) && o.stdinOnce == c.stdinOnce : !has(c.stdinOnce)) &&
+          (has(o.tty) ? has(c.tty) && o.tty == c.tty : !has(c.tty))))
       message: "a conta do deploy só troca a imagem do pad"
     - expression: >-
-        (has(variables.velho.initContainers) ? has(variables.novo.initContainers) && variables.velho.initContainers == variables.novo.initContainers : !has(variables.novo.initContainers)) &&
         (has(variables.velho.volumes) ? has(variables.novo.volumes) && variables.velho.volumes == variables.novo.volumes : !has(variables.novo.volumes)) &&
-        (has(variables.velho.securityContext) ? has(variables.novo.securityContext) && variables.velho.securityContext == variables.novo.securityContext : !has(variables.novo.securityContext)) &&
-        (has(variables.velho.serviceAccountName) ? has(variables.novo.serviceAccountName) && variables.velho.serviceAccountName == variables.novo.serviceAccountName : !has(variables.novo.serviceAccountName)) &&
-        (has(variables.velho.automountServiceAccountToken) ? has(variables.novo.automountServiceAccountToken) && variables.velho.automountServiceAccountToken == variables.novo.automountServiceAccountToken : !has(variables.novo.automountServiceAccountToken)) &&
+        (has(variables.velho.initContainers) ? has(variables.novo.initContainers) && variables.velho.initContainers == variables.novo.initContainers : !has(variables.novo.initContainers)) &&
+        (has(variables.velho.ephemeralContainers) ? has(variables.novo.ephemeralContainers) && variables.velho.ephemeralContainers == variables.novo.ephemeralContainers : !has(variables.novo.ephemeralContainers)) &&
+        (has(variables.velho.restartPolicy) ? has(variables.novo.restartPolicy) && variables.velho.restartPolicy == variables.novo.restartPolicy : !has(variables.novo.restartPolicy)) &&
+        (has(variables.velho.terminationGracePeriodSeconds) ? has(variables.novo.terminationGracePeriodSeconds) && variables.velho.terminationGracePeriodSeconds == variables.novo.terminationGracePeriodSeconds : !has(variables.novo.terminationGracePeriodSeconds)) &&
+        (has(variables.velho.activeDeadlineSeconds) ? has(variables.novo.activeDeadlineSeconds) && variables.velho.activeDeadlineSeconds == variables.novo.activeDeadlineSeconds : !has(variables.novo.activeDeadlineSeconds)) &&
+        (has(variables.velho.dnsPolicy) ? has(variables.novo.dnsPolicy) && variables.velho.dnsPolicy == variables.novo.dnsPolicy : !has(variables.novo.dnsPolicy)) &&
         (has(variables.velho.nodeSelector) ? has(variables.novo.nodeSelector) && variables.velho.nodeSelector == variables.novo.nodeSelector : !has(variables.novo.nodeSelector)) &&
+        (has(variables.velho.serviceAccountName) ? has(variables.novo.serviceAccountName) && variables.velho.serviceAccountName == variables.novo.serviceAccountName : !has(variables.novo.serviceAccountName)) &&
+        (has(variables.velho.serviceAccount) ? has(variables.novo.serviceAccount) && variables.velho.serviceAccount == variables.novo.serviceAccount : !has(variables.novo.serviceAccount)) &&
+        (has(variables.velho.automountServiceAccountToken) ? has(variables.novo.automountServiceAccountToken) && variables.velho.automountServiceAccountToken == variables.novo.automountServiceAccountToken : !has(variables.novo.automountServiceAccountToken)) &&
+        (has(variables.velho.nodeName) ? has(variables.novo.nodeName) && variables.velho.nodeName == variables.novo.nodeName : !has(variables.novo.nodeName)) &&
+        (has(variables.velho.hostNetwork) ? has(variables.novo.hostNetwork) && variables.velho.hostNetwork == variables.novo.hostNetwork : !has(variables.novo.hostNetwork)) &&
+        (has(variables.velho.hostPID) ? has(variables.novo.hostPID) && variables.velho.hostPID == variables.novo.hostPID : !has(variables.novo.hostPID)) &&
+        (has(variables.velho.hostIPC) ? has(variables.novo.hostIPC) && variables.velho.hostIPC == variables.novo.hostIPC : !has(variables.novo.hostIPC)) &&
+        (has(variables.velho.shareProcessNamespace) ? has(variables.novo.shareProcessNamespace) && variables.velho.shareProcessNamespace == variables.novo.shareProcessNamespace : !has(variables.novo.shareProcessNamespace)) &&
+        (has(variables.velho.securityContext) ? has(variables.novo.securityContext) && variables.velho.securityContext == variables.novo.securityContext : !has(variables.novo.securityContext)) &&
+        (has(variables.velho.imagePullSecrets) ? has(variables.novo.imagePullSecrets) && variables.velho.imagePullSecrets == variables.novo.imagePullSecrets : !has(variables.novo.imagePullSecrets)) &&
+        (has(variables.velho.hostname) ? has(variables.novo.hostname) && variables.velho.hostname == variables.novo.hostname : !has(variables.novo.hostname)) &&
+        (has(variables.velho.subdomain) ? has(variables.novo.subdomain) && variables.velho.subdomain == variables.novo.subdomain : !has(variables.novo.subdomain)) &&
+        (has(variables.velho.affinity) ? has(variables.novo.affinity) && variables.velho.affinity == variables.novo.affinity : !has(variables.novo.affinity)) &&
+        (has(variables.velho.schedulerName) ? has(variables.novo.schedulerName) && variables.velho.schedulerName == variables.novo.schedulerName : !has(variables.novo.schedulerName)) &&
         (has(variables.velho.tolerations) ? has(variables.novo.tolerations) && variables.velho.tolerations == variables.novo.tolerations : !has(variables.novo.tolerations)) &&
         (has(variables.velho.hostAliases) ? has(variables.novo.hostAliases) && variables.velho.hostAliases == variables.novo.hostAliases : !has(variables.novo.hostAliases)) &&
-        object.spec.template.metadata == oldObject.spec.template.metadata
+        (has(variables.velho.priorityClassName) ? has(variables.novo.priorityClassName) && variables.velho.priorityClassName == variables.novo.priorityClassName : !has(variables.novo.priorityClassName)) &&
+        (has(variables.velho.priority) ? has(variables.novo.priority) && variables.velho.priority == variables.novo.priority : !has(variables.novo.priority)) &&
+        (has(variables.velho.dnsConfig) ? has(variables.novo.dnsConfig) && variables.velho.dnsConfig == variables.novo.dnsConfig : !has(variables.novo.dnsConfig)) &&
+        (has(variables.velho.readinessGates) ? has(variables.novo.readinessGates) && variables.velho.readinessGates == variables.novo.readinessGates : !has(variables.novo.readinessGates)) &&
+        (has(variables.velho.runtimeClassName) ? has(variables.novo.runtimeClassName) && variables.velho.runtimeClassName == variables.novo.runtimeClassName : !has(variables.novo.runtimeClassName)) &&
+        (has(variables.velho.enableServiceLinks) ? has(variables.novo.enableServiceLinks) && variables.velho.enableServiceLinks == variables.novo.enableServiceLinks : !has(variables.novo.enableServiceLinks)) &&
+        (has(variables.velho.preemptionPolicy) ? has(variables.novo.preemptionPolicy) && variables.velho.preemptionPolicy == variables.novo.preemptionPolicy : !has(variables.novo.preemptionPolicy)) &&
+        (has(variables.velho.overhead) ? has(variables.novo.overhead) && variables.velho.overhead == variables.novo.overhead : !has(variables.novo.overhead)) &&
+        (has(variables.velho.topologySpreadConstraints) ? has(variables.novo.topologySpreadConstraints) && variables.velho.topologySpreadConstraints == variables.novo.topologySpreadConstraints : !has(variables.novo.topologySpreadConstraints)) &&
+        (has(variables.velho.setHostnameAsFQDN) ? has(variables.novo.setHostnameAsFQDN) && variables.velho.setHostnameAsFQDN == variables.novo.setHostnameAsFQDN : !has(variables.novo.setHostnameAsFQDN)) &&
+        (has(variables.velho.os) ? has(variables.novo.os) && variables.velho.os == variables.novo.os : !has(variables.novo.os)) &&
+        (has(variables.velho.hostUsers) ? has(variables.novo.hostUsers) && variables.velho.hostUsers == variables.novo.hostUsers : !has(variables.novo.hostUsers)) &&
+        (has(variables.velho.schedulingGates) ? has(variables.novo.schedulingGates) && variables.velho.schedulingGates == variables.novo.schedulingGates : !has(variables.novo.schedulingGates)) &&
+        (has(variables.velho.resourceClaims) ? has(variables.novo.resourceClaims) && variables.velho.resourceClaims == variables.novo.resourceClaims : !has(variables.novo.resourceClaims)) &&
+        (has(variables.velho.resources) ? has(variables.novo.resources) && variables.velho.resources == variables.novo.resources : !has(variables.novo.resources))
       message: "a conta do deploy não muda o pod, só a imagem"
+    - expression: >-
+        (has(oldObject.spec.replicas) ? has(object.spec.replicas) && oldObject.spec.replicas == object.spec.replicas : !has(object.spec.replicas)) &&
+        (has(oldObject.spec.selector) ? has(object.spec.selector) && oldObject.spec.selector == object.spec.selector : !has(object.spec.selector)) &&
+        (has(oldObject.spec.strategy) ? has(object.spec.strategy) && oldObject.spec.strategy == object.spec.strategy : !has(object.spec.strategy)) &&
+        (has(oldObject.spec.minReadySeconds) ? has(object.spec.minReadySeconds) && oldObject.spec.minReadySeconds == object.spec.minReadySeconds : !has(object.spec.minReadySeconds)) &&
+        (has(oldObject.spec.revisionHistoryLimit) ? has(object.spec.revisionHistoryLimit) && oldObject.spec.revisionHistoryLimit == object.spec.revisionHistoryLimit : !has(object.spec.revisionHistoryLimit)) &&
+        (has(oldObject.spec.paused) ? has(object.spec.paused) && oldObject.spec.paused == object.spec.paused : !has(object.spec.paused)) &&
+        (has(oldObject.spec.progressDeadlineSeconds) ? has(object.spec.progressDeadlineSeconds) && oldObject.spec.progressDeadlineSeconds == object.spec.progressDeadlineSeconds : !has(object.spec.progressDeadlineSeconds)) &&
+        object.spec.template.metadata == oldObject.spec.template.metadata
+      message: "a conta do deploy não muda réplicas, estratégia nem o resto do Deployment"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
