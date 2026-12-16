@@ -41,7 +41,8 @@ conferir)
 		sleep 3
 	done
 	echo "status $code"
-	kubectl --kubeconfig "$HOME/.kube/pad-deploy.yaml" -n pad logs deploy/pad --tail 20
+	# a conta do deploy não lê logs (podem ter dados dos usuários): o estado dos pods basta para o diagnóstico
+	kubectl --kubeconfig "$HOME/.kube/pad-deploy.yaml" -n pad get pods -l app=pad -o wide
 	exit 1
 	;;
 *)
