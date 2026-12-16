@@ -69,12 +69,17 @@ trap devolver EXIT
 # parado (e com o pod já fora) para o SQLite não ser copiado no meio de uma escrita;
 # fora o /publico, que é descartável e chega a 1 GB
 k scale deploy/pad --replicas=0
+# só segue com uma consulta que deu certo e não achou pod: uma falha do kubectl não conta como "parado"
+parado=
 for _ in $(seq 60); do
-	[ -z "$(k get pods -l app=pad -o name)" ] && break
+	if pods=$(k get pods -l app=pad -o name) && [ -z "$pods" ]; then
+		parado=1
+		break
+	fi
 	sleep 2
 done
-[ -z "$(k get pods -l app=pad -o name)" ] || {
-	echo "o pad não parou" >&2
+[ -n "$parado" ] || {
+	echo "o pad não parou (ou o cluster não respondeu)" >&2
 	exit 1
 }
 docker run --rm --network none -v "$DADOS:/data:ro" alpine:3 tar czf - -C /data --exclude=./docs/publico --exclude=./docs/publico.txt . >"$parcial"

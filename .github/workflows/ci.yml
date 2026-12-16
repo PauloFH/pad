@@ -39,6 +39,10 @@ jobs:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # uma publicação por vez, na ordem dos pushes: um build antigo não regrava o :main depois do novo
+    concurrency:
+      group: imagem-main
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write

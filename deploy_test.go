@@ -22,29 +22,41 @@ case "$*" in
 	[ -n "${SEM_ARM:-}" ] || echo '{"platform": {"architecture": "arm64", "os": "linux"}},'
 	echo '{"platform": {"architecture": "unknown", "os": "unknown"}}]}'
 	;;
-"compose"*) [ -z "${FALHA_PONTE:-}" ] || exit 1 ;;
+"compose"*)
+	[ -z "${FALHA_PONTE:-}" ] || exit 1
+	# só subir a ponte conta: um down ou outro arquivo tiraria o pad do ar
+	[ "$*" = "compose -p pad-ponte -f compose.ponte.yaml up -d" ] || exit 1
+	;;
 "run --rm"*)
 	[ -z "${FALHA_BACKUP:-}" ] || exit 1
 	[ -z "${SINAL:-}" ] || { kill -TERM "$PPID"; exit 0; }
-	tar czf - -C "$DADOS_FALSOS" .
+	# a pasta de dados montada só para leitura e o tar de dentro dela, ou não é backup
+	case "$*" in *" -v $PAD_DADOS:/data:ro alpine:3 tar czf - -C /data "*) ;; *) exit 1 ;; esac
+	tar czf - -C "$PAD_DADOS" .
 	;;
 esac
 `
-	// guarda a imagem em uso num arquivo, para o rollout falhar só com a versão nova
+	// guarda a imagem em uso num arquivo, para o rollout falhar só com a versão nova;
+	// depois de reduzir a zero, o pod antigo ainda aparece em duas consultas antes de sair
 	const kubectl = `#!/bin/sh
 echo "kubectl $*" >>"$LOG"
 case "$*" in
 *"get deploy pad"*) cat "$ESTADO" ;;
-*"get pods"*) ;;
+*"get pods"*)
+	[ -z "${FALHA_PODS:-}" ] || exit 1
+	n=$(cat "$PODS" 2>/dev/null || echo 0)
+	if [ "$n" -gt 0 ]; then echo $((n - 1)) >"$PODS"; echo pod/pad-antigo; else echo "pods: nenhum" >>"$LOG"; fi
+	;;
 *"set image"*) for a; do u=$a; done; echo "${u#pad=}" >"$ESTADO" ;;
-*"--replicas=0") [ -z "${FALHA_STOP:-}" ] || exit 1 ;;
+*"--replicas=0") [ -z "${FALHA_STOP:-}" ] || exit 1; echo 2 >"$PODS" ;;
 *"rollout status"*) [ -z "${FALHA_UP:-}" ] || ! grep -q :novo "$ESTADO" || exit 1 ;;
 esac
 `
 	rodar := func(t *testing.T, env ...string) (log, backups string, err error) {
 		t.Helper()
 		dir := t.TempDir()
-		for nome, corpo := range map[string]string{"docker": docker, "kubectl": kubectl} {
+		// a espera pelo pod não precisa durar de verdade no teste
+		for nome, corpo := range map[string]string{"docker": docker, "kubectl": kubectl, "sleep": "#!/bin/sh\n"} {
 			if err := os.WriteFile(filepath.Join(dir, nome), []byte(corpo), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -89,10 +101,11 @@ esac
 		logPath := filepath.Join(dir, "log")
 		cmd := exec.Command("sh", "deploy.sh")
 		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "LOG="+logPath, "ESTADO="+estado,
-			"PAD_BACKUPS="+backups, "DADOS_FALSOS="+dados, "PAD_SHA=novo", "PAD_KUBECONFIG="+filepath.Join(dir, "kubeconfig"))
+			"PODS="+filepath.Join(dir, "pods"), "PAD_BACKUPS="+backups, "PAD_DADOS="+dados, "PAD_SHA=novo",
+			"PAD_KUBECONFIG="+filepath.Join(dir, "kubeconfig"))
 		for _, e := range env {
 			if e == "BACKUP_VAZIO=1" {
-				e = "DADOS_FALSOS=" + vazio
+				e = "PAD_DADOS=" + vazio
 			}
 			cmd.Env = append(cmd.Env, e)
 		}
@@ -131,7 +144,12 @@ esac
 		if err != nil {
 			t.Fatal(err, log)
 		}
-		ordem(t, log, "manifest inspect ghcr.io/paulofh/pad:novo", "pull alpine:3", "compose -p pad-ponte", parar, "run --rm --network none", nova, subir, "rollout status")
+		ordem(t, log, "manifest inspect ghcr.io/paulofh/pad:novo", "pull alpine:3", "compose -p pad-ponte -f compose.ponte.yaml up -d",
+			parar, "pods: nenhum", "run --rm --network none -v ", ":/data:ro alpine:3 tar czf - -C /data", nova, subir, "rollout status")
+		// o pod antigo apareceu nas duas primeiras consultas: o backup só começou depois de ele sair
+		if n := strings.Count(strings.SplitN(log, "run --rm", 2)[0], "get pods"); n != 3 {
+			t.Fatalf("%d consultas de pods antes do backup, queria 3 (2 com o pod antigo e 1 vazia):\n%s", n, log)
+		}
 		if strings.Contains(log, atual) {
 			t.Fatalf("acionou a recuperação sem precisar:\n%s", log)
 		}
@@ -178,6 +196,7 @@ esac
 	// em todos estes, o serviço já pode estar parado: a versão atual tem de voltar, e a nova não sobe sem backup
 	for nome, env := range map[string]string{
 		"stop falha":             "FALHA_STOP=1",
+		"consulta de pods falha": "FALHA_PODS=1", // falha do kubectl não pode valer como "parado"
 		"backup falha":           "FALHA_BACKUP=1",
 		"backup sem o banco":     "BACKUP_VAZIO=1",
 		"sinal durante o backup": "SINAL=1",
