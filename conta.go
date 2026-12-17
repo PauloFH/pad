@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bufio"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -11,27 +12,27 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
-// backupsGuardados é o MANTER do deploy.sh: a política de privacidade e o apagar conta prometem esse número.
-const backupsGuardados = 7
+// diasBackup é por quanto tempo algo apagado ainda pode estar nas cópias de segurança do banco: o banco/pg guarda o
+// backup contínuo por 14 dias (retentionPolicy do ObjectStore no infra-k3s), mais o dia da cópia diária que abre a
+// janela. A política de privacidade e o apagar conta prometem esse número.
+const diasBackup = 15
 
 // apagarTudo atende o pedido de eliminação (LGPD, art. 18, VI): a conta, os documentos dela e, em cascata,
 // sessões, compartilhamentos, participação em grupos, convites gerados, máquinas e conversas. Ficam os grupos,
 // os documentos dos outros e o que a pessoa escreveu em /publico, que não guarda autor. Devolve quantos documentos saíram.
 func (a *app) apagarTudo(uid int64, nome string) (int, error) {
-	// o nome vira caminho no RemoveAll: uma conta "publico" de antes da regra levaria a área pública junto
+	// o nome vira o prefixo dos textos apagados: uma conta "publico" de antes da regra levaria a área pública junto
 	if checkUserName(nome) != nil {
 		return 0, fmt.Errorf("nome de conta %q fora do formato: apague à mão", nome)
 	}
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	docs, err := names(a.db, `SELECT name FROM docs WHERE owner_id = ?`, uid)
+	docs, err := names(a.db, `SELECT name FROM docs WHERE owner_id = $1`, uid)
 	if err != nil {
 		return 0, err
 	}
@@ -41,10 +42,14 @@ func (a *app) apagarTudo(uid int64, nome string) (int, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM docs WHERE owner_id = ?`, uid); err != nil {
+	// documento novo só nasce em /<nome>/... (view): todos os textos da conta ficam abaixo de <nome>/
+	if _, err := tx.Exec(`DELETE FROM textos WHERE nome LIKE $1`, likePrefixo(nome)); err != nil {
 		return 0, err
 	}
-	if res, err := tx.Exec(`DELETE FROM users WHERE id = ?`, uid); err != nil {
+	if _, err := tx.Exec(`DELETE FROM docs WHERE owner_id = $1`, uid); err != nil {
+		return 0, err
+	}
+	if res, err := tx.Exec(`DELETE FROM users WHERE id = $1`, uid); err != nil {
 		return 0, err
 	} else if n, _ := res.RowsAffected(); n != 1 {
 		return 0, errors.New("usuário não encontrado")
@@ -57,12 +62,6 @@ func (a *app) apagarTudo(uid int64, nome string) (int, error) {
 		a.hub.kill(d, "documento apagado")
 	}
 	a.mcp.derrubar(func(s *sessao) bool { return s.u.ID == uid })
-	// documento novo só nasce em /<nome>/... (view), então todos moram em docs/<nome>/. A conta já saiu: uma falha
-	// aqui não tem como ser repetida pela tela nem pelo CLI, então fica no log para a limpeza à mão.
-	pasta := filepath.Join(a.docsDir, nome)
-	if err := os.RemoveAll(pasta); err != nil {
-		log.Printf("apagar-tudo: a conta saiu, mas sobrou %s (apague à mão): %v", pasta, err)
-	}
 	return len(docs), nil
 }
 
@@ -70,8 +69,8 @@ func (a *app) apagarTudo(uid int64, nome string) (int, error) {
 type doConta struct{ Docs, Maquinas, Conversas int }
 
 func (a *app) contarDaConta(uid int64) (c doConta, err error) {
-	err = a.db.QueryRow(`SELECT (SELECT count(*) FROM docs WHERE owner_id = ?1),
-		(SELECT count(*) FROM mcp_maquinas WHERE user_id = ?1), (SELECT count(*) FROM mcp_conversas WHERE user_id = ?1)`,
+	err = a.db.QueryRow(`SELECT (SELECT count(*) FROM docs WHERE owner_id = $1),
+		(SELECT count(*) FROM mcp_maquinas WHERE user_id = $1), (SELECT count(*) FROM mcp_conversas WHERE user_id = $1)`,
 		uid).Scan(&c.Docs, &c.Maquinas, &c.Conversas)
 	return c, err
 }
@@ -99,7 +98,7 @@ func (a *app) apagarConta(w http.ResponseWriter, r *http.Request, u user) {
 	}
 	formularioDeSenha(w, r)
 	var hash []byte
-	if err := a.db.QueryRow(`SELECT hash FROM users WHERE id = ?`, u.ID).Scan(&hash); err != nil {
+	if err := a.db.QueryRow(`SELECT hash FROM users WHERE id = $1`, u.ID).Scan(&hash); err != nil {
 		serverError(w, err)
 		return
 	}
@@ -122,41 +121,22 @@ func (a *app) apagarConta(w http.ResponseWriter, r *http.Request, u user) {
 		return
 	}
 	apagarCookieSessao(w)
-	render(w, http.StatusOK, "msg", msgPage{Msg: "Sua conta e seus documentos foram apagados. As cópias de segurança são trocadas a cada atualização do pad: seus dados somem delas depois das próximas " + strconv.Itoa(backupsGuardados) + "."})
-}
-
-// travaDados segura o pad.lock da pasta de dados. O servidor o segura enquanto roda (espera=true: um servidor novo
-// aguarda o anterior sair); o apagar-tudo tenta sem esperar. O flock vale entre contêineres com o mesmo volume,
-// que é o caso do docker compose run ao lado do serviço.
-func travaDados(dir string, espera bool) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(dir, "pad.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	modo := syscall.LOCK_EX
-	if !espera {
-		modo |= syscall.LOCK_NB
-	}
-	if err := syscall.Flock(int(f.Fd()), modo); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	render(w, http.StatusOK, "msg", msgPage{Msg: "Sua conta e seus documentos foram apagados. As cópias de segurança do banco ainda podem tê-los por até " + strconv.Itoa(diasBackup) + " dias."})
 }
 
 // apagarTudoCLI é o caminho do pedido por e-mail. O servidor no ar guarda documentos abertos na memória e não
 // veria a exclusão feita por outro processo, então aqui o pad tem de estar parado.
 func apagarTudoCLI(a *app, nome string, stdin io.Reader) error {
-	trava, err := travaDados(a.dataDir, false)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
-		return errors.New("o pad está no ar: pare o serviço (docker compose stop) e rode com docker compose run --rm")
+	t, err := travar(context.Background(), a.db, false)
+	if errors.Is(err, errNoAr) {
+		return errors.New("o pad está no ar: pare o serviço (kubectl -n pad scale deploy/pad --replicas=0) e rode de novo")
 	}
 	if err != nil {
 		return err
 	}
-	defer trava.Close() // fechar solta o flock; segurá-lo até o fim impede o servidor de subir no meio
+	defer t.soltar() // segurá-la até o fim impede o servidor de subir no meio
 	var uid int64
-	err = a.db.QueryRow(`SELECT id FROM users WHERE name = ?`, nome).Scan(&uid)
+	err = a.db.QueryRow(`SELECT id FROM users WHERE name = $1`, nome).Scan(&uid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("usuário %q não existe", nome)
 	}
@@ -177,7 +157,7 @@ func apagarTudoCLI(a *app, nome string, stdin io.Reader) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s apagado com %d documentos. Os %d backups em ~/pad-backups ainda têm os dados até saírem da rotação.\n", nome, n, backupsGuardados)
+	fmt.Printf("%s apagado com %d documentos. As cópias de segurança do banco/pg ainda têm os dados por até %d dias.\n", nome, n, diasBackup)
 	return nil
 }
 
@@ -185,7 +165,7 @@ func apagarTudoCLI(a *app, nome string, stdin io.Reader) error {
 // as conversas com as mensagens e um conta.json com grupos, compartilhamentos e máquinas (sem o hash da chave).
 // Dos documentos dos outros vai só o nome: o texto é de quem o escreveu.
 func (a *app) exportar(w http.ResponseWriter, r *http.Request, u user) {
-	docs, err := names(a.db, `SELECT name FROM docs WHERE owner_id = ? ORDER BY name`, u.ID)
+	docs, err := names(a.db, `SELECT name FROM docs WHERE owner_id = $1 ORDER BY name`, u.ID)
 	if err != nil {
 		serverError(w, err)
 		return
@@ -266,17 +246,17 @@ func (a *app) contaJSON(u user) (any, error) {
 		// lista vazia sai [] e não null: o arquivo é para pessoas lerem
 		Documentos: []compartilhamento{}, Maquinas: []maquina{}}
 	var err error
-	if c.Grupos, err = names(a.db, `SELECT g.name FROM groups g JOIN members m ON m.group_id = g.id WHERE m.user_id = ? ORDER BY 1`, u.ID); err != nil {
+	if c.Grupos, err = names(a.db, `SELECT g.name FROM groups g JOIN members m ON m.group_id = g.id WHERE m.user_id = $1 ORDER BY 1`, u.ID); err != nil {
 		return nil, err
 	}
-	if c.CompartilhadosComigo, err = names(a.db, `SELECT doc FROM user_shares WHERE user_id = ?1
-		UNION SELECT s.doc FROM group_shares s JOIN members m ON m.group_id = s.group_id WHERE m.user_id = ?1 ORDER BY 1`, u.ID); err != nil {
+	if c.CompartilhadosComigo, err = names(a.db, `SELECT doc FROM user_shares WHERE user_id = $1
+		UNION SELECT s.doc FROM group_shares s JOIN members m ON m.group_id = s.group_id WHERE m.user_id = $1 ORDER BY 1`, u.ID); err != nil {
 		return nil, err
 	}
-	rows, err := a.db.Query(`SELECT d.name, d.public, coalesce((SELECT group_concat(x, char(10)) FROM (
+	rows, err := a.db.Query(`SELECT d.name, d.public, coalesce((SELECT string_agg(x, chr(10)) FROM (
 			SELECT 'usuário ' || u.name AS x FROM user_shares s JOIN users u ON u.id = s.user_id WHERE s.doc = d.name
-			UNION ALL SELECT 'grupo ' || g.name FROM group_shares s JOIN groups g ON g.id = s.group_id WHERE s.doc = d.name)), '')
-		FROM docs d WHERE d.owner_id = ? ORDER BY d.name`, u.ID)
+			UNION ALL SELECT 'grupo ' || g.name FROM group_shares s JOIN groups g ON g.id = s.group_id WHERE s.doc = d.name) c), '')
+		FROM docs d WHERE d.owner_id = $1 ORDER BY d.name`, u.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +275,7 @@ func (a *app) contaJSON(u user) (any, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	ms, err := a.db.Query(`SELECT nome, criada, vista FROM mcp_maquinas WHERE user_id = ? ORDER BY nome`, u.ID)
+	ms, err := a.db.Query(`SELECT nome, criada, vista FROM mcp_maquinas WHERE user_id = $1 ORDER BY nome`, u.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +308,7 @@ func (a *app) conversasJSON(uid int64) (any, error) {
 		Leituras     []leitura
 	}
 	rows, err := a.db.Query(`SELECT c.nome, c.criada, m.id, m.autor, m.rotulo, m.humano, m.em, m.texto
-		FROM mcp_conversas c LEFT JOIN mcp_mensagens m ON m.conversa_id = c.id WHERE c.user_id = ? ORDER BY c.nome, m.id`, uid)
+		FROM mcp_conversas c LEFT JOIN mcp_mensagens m ON m.conversa_id = c.id WHERE c.user_id = $1 ORDER BY c.nome, m.id`, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +335,7 @@ func (a *app) conversasJSON(uid int64) (any, error) {
 		return nil, err
 	}
 	lidos, err := a.db.Query(`SELECT c.nome, l.apelido, l.ate FROM mcp_lido l JOIN mcp_conversas c ON c.id = l.conversa_id
-		WHERE c.user_id = ? ORDER BY c.nome, l.apelido`, uid)
+		WHERE c.user_id = $1 ORDER BY c.nome, l.apelido`, uid)
 	if err != nil {
 		return nil, err
 	}

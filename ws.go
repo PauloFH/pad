@@ -238,7 +238,7 @@ func writeLoop(ctx context.Context, c *websocket.Conn, p *peer) {
 func (a *app) recheckPeer(d *liveDoc, p *peer) {
 	u := p.u
 	if p.sid != "" {
-		err := a.db.QueryRow(`SELECT 1 FROM sessions WHERE token = ? AND expires > ?`, p.sid, time.Now().Unix()).Scan(new(int))
+		err := a.db.QueryRow(`SELECT 1 FROM sessions WHERE token = $1 AND expires > $2`, p.sid, time.Now().Unix()).Scan(new(int))
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			u = user{}

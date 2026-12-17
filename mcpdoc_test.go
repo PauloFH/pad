@@ -6,8 +6,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -154,8 +152,8 @@ func TestLerEscreverDocumento(t *testing.T) {
 		ag.quer("ler_documento", map[string]any{"caminho": c}, true, "área pública")
 		ag.quer("escrever_documento", map[string]any{"caminho": c, "texto": "oi", "versao": ""}, true, "área pública")
 	}
-	if _, err := os.Stat(filepath.Join(a.docsDir, "publico", "mural.txt")); !os.IsNotExist(err) {
-		t.Fatalf("agente criou documento em /publico: %v", err)
+	if _, ok := textoGravado(t, a, "publico/mural"); ok {
+		t.Fatal("agente criou documento em /publico")
 	}
 }
 

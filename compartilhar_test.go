@@ -12,7 +12,7 @@ import (
 )
 
 func TestPainelCompartilhar(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}

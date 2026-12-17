@@ -111,7 +111,7 @@ textarea[readonly]:focus-visible{outline:2px solid var(--acc);outline-offset:-2p
 <li>{{.Maquinas}} máquina{{if ne .Maquinas 1}}s{{end}} de agente e as chaves;</li>
 <li>{{.Conversas}} conversa{{if ne .Conversas 1}}s{{end}} com as mensagens.</li>
 </ul>
-<p class="sub">Ficam os documentos de outras pessoas e o que você escreveu na área pública. Antes, se quiser guardar uma cópia, use <a href="/_conta/exportar">baixar meus dados</a>. As cópias de segurança são trocadas a cada atualização do pad, e seus dados somem delas depois das próximas {{(lim).Backups}}.</p>
+<p class="sub">Ficam os documentos de outras pessoas e o que você escreveu na área pública. Antes, se quiser guardar uma cópia, use <a href="/_conta/exportar">baixar meus dados</a>. As cópias de segurança do banco ainda podem ter seus dados por até {{(lim).DiasBackup}} dias.</p>
 {{if .Err}}<p class="err" role="alert">{{.Err}}</p>{{end}}
 <form method="post" action="/_conta/apagar">
 <input name="usuario" autocomplete="username" value="{{.Me}}" hidden>{{/* o gerenciador de senhas sabe de que conta é a senha */}}
@@ -177,7 +177,7 @@ textarea[readonly]:focus-visible{outline:2px solid var(--acc);outline-offset:-2p
 <li>Sessão: até você sair ou até passar {{(lim).DiasSessao}} dias sem uso.</li>
 <li>Conta, documentos e conversas: enquanto a conta existir. Um documento, uma conversa ou a conta inteira que você apaga sai na hora do servidor.</li>
 <li>Área pública: até alguém apagar o texto, um administrador apagar o documento ou a remoção automática, que, quando a área enche, apaga primeiro os documentos editados há mais tempo.</li>
-<li>Backups: a cada atualização do sistema é feita uma cópia (sem a área pública) e só as {{(lim).Backups}} mais recentes são mantidas. Algo apagado pode continuar nelas até sair dessa rotação.</li>
+<li>Backups: o banco de dados, área pública incluída, tem cópia contínua e uma cópia por dia, guardadas no mesmo provedor, e o que passa de {{(lim).DiasBackup}} dias é descartado. Algo apagado pode continuar nelas até lá.</li>
 <li>IP: só na memória, durante as contagens de limite (até 15 minutos).</li>
 <li>Registros do servidor: apagados pela rotação, que guarda no máximo 30 MB e descarta os mais antigos primeiro.</li>
 </ul>

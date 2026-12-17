@@ -1,9 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -40,14 +42,25 @@ type consulta interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
 
-// conversaID normaliza o nome e acha a conversa do usuário.
-func conversaID(q consulta, uid int64, nome string) (int64, error) {
+// Travas da conversa, para conversaID numa transação. Os ids das mensagens saem de uma sequência e, entre
+// transações, podem confirmar fora de ordem: sem trava, uma mensagem de id menor confirmada depois de outra
+// ficaria atrás de um lido que já passou dela, e o agente nunca a receberia. Quem grava pega a conversa
+// FOR UPDATE; quem lê e marca o lido, FOR SHARE. Assim nenhuma gravação confirma entre a leitura e o lido, e
+// cada mensagem nova tem id maior que todas as já confirmadas na conversa.
+const (
+	semTrava   = ""
+	paraLer    = " FOR SHARE"
+	paraGravar = " FOR UPDATE"
+)
+
+// conversaID normaliza o nome e acha a conversa do usuário, com a trava pedida (semTrava fora de transação).
+func conversaID(q consulta, uid int64, nome, trava string) (int64, error) {
 	nome, ok := curto(nome)
 	if !ok {
 		return 0, errNomeInvalido
 	}
 	var id int64
-	err := q.QueryRow(`SELECT id FROM mcp_conversas WHERE user_id = ? AND nome = ?`, uid, nome).Scan(&id)
+	err := q.QueryRow(`SELECT id FROM mcp_conversas WHERE user_id = $1 AND nome = $2`+trava, uid, nome).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, errSemConversa
 	}
@@ -64,13 +77,12 @@ func validarMensagem(m mensagem) error {
 	return nil
 }
 
+// inserirMensagem grava m em cid, que quem chama já travou paraGravar (ou acabou de criar, na mesma transação).
 func inserirMensagem(q consulta, cid int64, m mensagem) (int64, error) {
-	res, err := q.Exec(`INSERT INTO mcp_mensagens (conversa_id, autor, rotulo, humano, em, texto) VALUES (?, ?, ?, ?, ?, ?)`,
-		cid, m.Autor, m.Rotulo, m.Humano, time.Now().Unix(), m.Texto)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	var id int64
+	err := q.QueryRow(`INSERT INTO mcp_mensagens (conversa_id, autor, rotulo, humano, em, texto)
+		VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`, cid, m.Autor, m.Rotulo, m.Humano, time.Now().Unix(), m.Texto).Scan(&id)
+	return id, err
 }
 
 func (a *app) criarConversa(uid int64, nome string, autor mensagem) error {
@@ -86,15 +98,12 @@ func (a *app) criarConversa(uid int64, nome string, autor mensagem) error {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`INSERT INTO mcp_conversas (user_id, nome, criada) VALUES (?, ?, ?)
-		ON CONFLICT (user_id, nome) DO NOTHING`, uid, nome, time.Now().Unix())
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	var cid int64
+	err = tx.QueryRow(`INSERT INTO mcp_conversas (user_id, nome, criada) VALUES ($1, $2, $3)
+		ON CONFLICT (user_id, nome) DO NOTHING RETURNING id`, uid, nome, time.Now().Unix()).Scan(&cid)
+	if errors.Is(err, sql.ErrNoRows) {
 		return errConversaExiste
 	}
-	cid, err := res.LastInsertId()
 	if err != nil {
 		return err
 	}
@@ -112,12 +121,20 @@ func (a *app) enviarMensagem(uid int64, conversa string, m mensagem) (int64, err
 	if err := validarMensagem(m); err != nil {
 		return 0, err
 	}
-	cid, err := conversaID(a.db, uid, conversa)
+	tx, err := a.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	id, err := inserirMensagem(a.db, cid, m)
+	defer tx.Rollback()
+	cid, err := conversaID(tx, uid, conversa, paraGravar)
 	if err != nil {
+		return 0, err
+	}
+	id, err := inserirMensagem(tx, cid, m)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	a.mcp.avisar()
@@ -127,13 +144,13 @@ func (a *app) enviarMensagem(uid int64, conversa string, m mensagem) (int64, err
 // lerMensagens devolve as mensagens com id > depois, e só as de outros autores se outrosDe não for vazio.
 func lerMensagens(q consulta, cid, depois int64, outrosDe string) ([]mensagem, error) {
 	return escanear(q.Query(`SELECT id, autor, rotulo, humano, em, texto FROM mcp_mensagens
-		WHERE conversa_id = ? AND id > ? AND autor <> ? ORDER BY id`, cid, depois, outrosDe))
+		WHERE conversa_id = $1 AND id > $2 AND autor <> $3 ORDER BY id`, cid, depois, outrosDe))
 }
 
 // mensagensAntes devolve as n mensagens anteriores a antes (0: as mais recentes), em ordem, e se há outras mais antigas.
 // É a página do chat no navegador: uma conversa longa não chega inteira de uma vez.
 func (a *app) mensagensAntes(uid int64, conversa string, antes int64, n int) ([]mensagem, bool, error) {
-	cid, err := conversaID(a.db, uid, conversa)
+	cid, err := conversaID(a.db, uid, conversa, semTrava)
 	if err != nil {
 		return nil, false, err
 	}
@@ -141,7 +158,7 @@ func (a *app) mensagensAntes(uid int64, conversa string, antes int64, n int) ([]
 		antes = math.MaxInt64
 	}
 	ms, err := escanear(a.db.Query(`SELECT id, autor, rotulo, humano, em, texto FROM mcp_mensagens
-		WHERE conversa_id = ? AND id < ? ORDER BY id DESC LIMIT ?`, cid, antes, n+1))
+		WHERE conversa_id = $1 AND id < $2 ORDER BY id DESC LIMIT $3`, cid, antes, n+1))
 	mais := len(ms) > n
 	if mais {
 		ms = ms[:n]
@@ -170,7 +187,7 @@ func escanear(rows *sql.Rows, err error) ([]mensagem, error) {
 
 // mensagens é para o navegador e só lê; o lido da pessoa o chatMsgs grava à parte, com lidoPor.
 func (a *app) mensagens(uid int64, conversa string, depois int64) ([]mensagem, error) {
-	cid, err := conversaID(a.db, uid, conversa)
+	cid, err := conversaID(a.db, uid, conversa, semTrava)
 	if err != nil {
 		return nil, err
 	}
@@ -178,26 +195,28 @@ func (a *app) mensagens(uid int64, conversa string, depois int64) ([]mensagem, e
 }
 
 // lidoPor põe em dia o lido de quem leu pelo navegador; é pelo login, que o apresentar nunca dá a um agente.
+// Sem trava: a gravação em curso, se houver, terá id maior que o MAX(id) visto aqui e conta como não lida.
 func (a *app) lidoPor(uid int64, conversa, login string) error {
-	cid, err := conversaID(a.db, uid, conversa)
+	cid, err := conversaID(a.db, uid, conversa, semTrava)
 	if err != nil {
 		return err
 	}
 	return marcarLido(a.db, cid, login)
 }
 
+// marcarLido leva o lido do apelido até a última mensagem confirmada; nunca volta atrás.
 func marcarLido(q consulta, cid int64, apelido string) error {
 	_, err := q.Exec(`INSERT INTO mcp_lido (conversa_id, apelido, ate)
-		VALUES (?, ?, (SELECT COALESCE(MAX(id), 0) FROM mcp_mensagens WHERE conversa_id = ?))
-		ON CONFLICT (conversa_id, apelido) DO UPDATE SET ate = excluded.ate`, cid, apelido, cid)
+		VALUES ($1, $2, (SELECT COALESCE(MAX(id), 0) FROM mcp_mensagens WHERE conversa_id = $1))
+		ON CONFLICT (conversa_id, apelido) DO UPDATE SET ate = GREATEST(mcp_lido.ate, excluded.ate)`, cid, apelido)
 	return err
 }
 
-// desde é o ponto a partir do qual há novidade para o apelido: o que ele já leu
+// desde é o ponto a partir do qual há novidade para o apelido ($1): o que ele já leu
 // ou, se nunca leu, a última fala dele (quem acabou de entrar não recebe o histórico).
 const desdeSQL = `COALESCE(
-	(SELECT ate FROM mcp_lido WHERE conversa_id = c.id AND apelido = :apelido),
-	(SELECT MAX(id) FROM mcp_mensagens WHERE conversa_id = c.id AND autor = :apelido), 0)`
+	(SELECT ate FROM mcp_lido WHERE conversa_id = c.id AND apelido = $1),
+	(SELECT MAX(id) FROM mcp_mensagens WHERE conversa_id = c.id AND autor = $1), 0)`
 
 // lerConversa e novidades amarram a transação ao ctx: numa chamada cancelada o Commit recusa e o lido não é gravado.
 func (a *app) lerConversa(ctx context.Context, uid int64, conversa, apelido string, tudo bool) ([]mensagem, error) {
@@ -206,12 +225,12 @@ func (a *app) lerConversa(ctx context.Context, uid int64, conversa, apelido stri
 		return nil, err
 	}
 	defer tx.Rollback()
-	cid, err := conversaID(tx, uid, conversa)
+	cid, err := conversaID(tx, uid, conversa, paraLer)
 	if err != nil {
 		return nil, err
 	}
 	var ate int64
-	err = tx.QueryRow(`SELECT ate FROM mcp_lido WHERE conversa_id = ? AND apelido = ?`, cid, apelido).Scan(&ate)
+	err = tx.QueryRow(`SELECT ate FROM mcp_lido WHERE conversa_id = $1 AND apelido = $2`, cid, apelido).Scan(&ate)
 	if errors.Is(err, sql.ErrNoRows) {
 		tudo = true
 	} else if err != nil {
@@ -240,7 +259,7 @@ func (a *app) novidades(ctx context.Context, uid int64, conversas []string, apel
 	defer tx.Rollback()
 	ids := map[string]int64{} // nome -> id
 	if len(conversas) == 0 {
-		rows, err := tx.Query(`SELECT nome, id FROM mcp_conversas WHERE user_id = ?`, uid)
+		rows, err := tx.Query(`SELECT nome, id FROM mcp_conversas WHERE user_id = $1`, uid)
 		if err != nil {
 			return nil, err
 		}
@@ -259,18 +278,24 @@ func (a *app) novidades(ctx context.Context, uid int64, conversas []string, apel
 		}
 	}
 	for _, nome := range conversas {
-		id, err := conversaID(tx, uid, nome)
+		id, err := conversaID(tx, uid, nome, semTrava)
 		if err != nil {
 			return nil, err
 		}
 		nome, _ = curto(nome)
 		ids[nome] = id
 	}
+	// em ordem de id: duas chamadas juntas do mesmo apelido pegam as linhas do lido na mesma ordem, sem impasse
+	nomes := slices.SortedFunc(maps.Keys(ids), func(x, y string) int { return cmp.Compare(ids[x], ids[y]) })
 	out := map[string][]mensagem{}
-	for nome, cid := range ids {
+	for _, nome := range nomes {
+		cid := ids[nome]
 		var desde int64
-		err := tx.QueryRow(`SELECT `+desdeSQL+` FROM mcp_conversas c WHERE c.id = :id`,
-			sql.Named("apelido", apelido), sql.Named("id", cid)).Scan(&desde)
+		// a trava também confirma que a conversa ainda existe; apagada no meio, sai da resposta
+		err := tx.QueryRow(`SELECT `+desdeSQL+` FROM mcp_conversas c WHERE c.id = $2`+paraLer, apelido, cid).Scan(&desde)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -291,11 +316,10 @@ func (a *app) novidades(ctx context.Context, uid int64, conversas []string, apel
 
 func (a *app) listarConversas(uid int64, apelido string) ([]conversaRow, error) {
 	rows, err := a.db.Query(`SELECT c.nome, u.rotulo, u.em,
-		(SELECT COUNT(*) FROM mcp_mensagens WHERE conversa_id = c.id AND autor <> :apelido AND id > `+desdeSQL+`)
+		(SELECT COUNT(*) FROM mcp_mensagens WHERE conversa_id = c.id AND autor <> $1 AND id > `+desdeSQL+`)
 		FROM mcp_conversas c
 		JOIN mcp_mensagens u ON u.id = (SELECT MAX(id) FROM mcp_mensagens WHERE conversa_id = c.id)
-		WHERE c.user_id = :uid ORDER BY u.id DESC`,
-		sql.Named("apelido", apelido), sql.Named("uid", uid))
+		WHERE c.user_id = $2 ORDER BY u.id DESC`, apelido, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +342,7 @@ func (a *app) apagarConversa(uid int64, nome string) error {
 	if !ok {
 		return errNomeInvalido
 	}
-	res, err := a.db.Exec(`DELETE FROM mcp_conversas WHERE user_id = ? AND nome = ?`, uid, nome)
+	res, err := a.db.Exec(`DELETE FROM mcp_conversas WHERE user_id = $1 AND nome = $2`, uid, nome)
 	if err != nil {
 		return err
 	}

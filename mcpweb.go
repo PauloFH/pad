@@ -221,7 +221,7 @@ func humana(u user, texto string) mensagem {
 func (a *app) conversaDaRota(w http.ResponseWriter, r *http.Request, u user) (string, bool) {
 	nome, ok := curto(r.PathValue("nome"))
 	if ok {
-		_, err := conversaID(a.db, u.ID, nome)
+		_, err := conversaID(a.db, u.ID, nome, semTrava)
 		if err == nil {
 			return nome, true
 		}

@@ -38,7 +38,7 @@ func pedir(t *testing.T, url string, h map[string]string) (*http.Response, strin
 }
 
 func TestCompressaoECacheDosEstaticos(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestLentasPeloPadraoDaRota(t *testing.T) {
 }
 
 func TestVitais(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}

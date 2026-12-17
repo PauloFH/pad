@@ -51,13 +51,13 @@ func nomeVisitante(b bicho, adj adjetivo) string {
 }
 
 // loadVisitorKey devolve a chave de assinatura dos visitantes, criando-a na primeira vez.
-// INSERT OR IGNORE + SELECT: dois processos (servidor e CLI) abrindo o banco juntos acabam com a mesma chave.
+// ON CONFLICT DO NOTHING + SELECT: dois processos (servidor e CLI) abrindo o banco juntos acabam com a mesma chave.
 func loadVisitorKey(db *sql.DB) ([]byte, error) {
 	fresh := make([]byte, 32)
 	if _, err := rand.Read(fresh); err != nil {
 		return nil, err
 	}
-	if _, err := db.Exec(`INSERT OR IGNORE INTO secrets (k, v) VALUES ('visitor', ?)`, fresh); err != nil {
+	if _, err := db.Exec(`INSERT INTO secrets (k, v) VALUES ('visitor', $1) ON CONFLICT (k) DO NOTHING`, fresh); err != nil {
 		return nil, err
 	}
 	var key []byte

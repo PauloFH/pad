@@ -10,7 +10,7 @@ import (
 // appComUsuarios cria um app em diretório temporário com os usuários, de id 1 em diante na ordem dada.
 func appComUsuarios(t *testing.T, names ...string) *app {
 	t.Helper()
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestMaquinas(t *testing.T) {
 		t.Fatal("chave errada aceita")
 	}
 	var n int
-	a.db.QueryRow(`SELECT count(*) FROM mcp_maquinas WHERE hash = ?`, []byte(chave)).Scan(&n)
+	a.db.QueryRow(`SELECT count(*) FROM mcp_maquinas WHERE hash = $1`, []byte(chave)).Scan(&n)
 	if n != 0 {
 		t.Fatal("a chave não pode ficar no banco")
 	}

@@ -6,17 +6,8 @@ import (
 	"testing"
 )
 
-func novoApp(t *testing.T, dir string) *app {
-	t.Helper()
-	a, err := openApp(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return a
-}
-
 func TestVisitorIdaEVolta(t *testing.T) {
-	a := novoApp(t, t.TempDir())
+	a := novoApp(t, bancoTeste(t))
 	id, name, token := a.newVisitor()
 	gid, gname, ok := a.parseVisitor(token)
 	if !ok || gid != id || gname != name {
@@ -25,14 +16,14 @@ func TestVisitorIdaEVolta(t *testing.T) {
 }
 
 func TestVisitorAdulterado(t *testing.T) {
-	a := novoApp(t, t.TempDir())
+	a := novoApp(t, bancoTeste(t))
 	id, _, token := a.newVisitor()
 	_, sig, _ := strings.Cut(token, ".")
 	forjado := base64.RawURLEncoding.EncodeToString([]byte(id+"|Capivara Falsa")) + "." + sig
 	if _, _, ok := a.parseVisitor(forjado); ok {
 		t.Error("nome trocado foi aceito")
 	}
-	if _, _, ok := novoApp(t, t.TempDir()).parseVisitor(token); ok {
+	if _, _, ok := novoApp(t, bancoTeste(t)).parseVisitor(token); ok {
 		t.Error("token de outra chave foi aceito")
 	}
 	for _, lixo := range []string{"", ".", "abc", "a.b", "!!!.@@@", token + ".x", strings.Split(token, ".")[0]} {
@@ -43,9 +34,9 @@ func TestVisitorAdulterado(t *testing.T) {
 }
 
 func TestVisitorChavePersiste(t *testing.T) {
-	dir := t.TempDir()
-	id, name, token := novoApp(t, dir).newVisitor()
-	gid, gname, ok := novoApp(t, dir).parseVisitor(token)
+	banco := bancoTeste(t)
+	id, name, token := novoApp(t, banco).newVisitor()
+	gid, gname, ok := novoApp(t, banco).parseVisitor(token)
 	if !ok || gid != id || gname != name {
 		t.Fatal("token antigo recusado após reabrir")
 	}
@@ -96,7 +87,7 @@ func TestNomesConcordam(t *testing.T) {
 		}
 		adjs[adj.m], adjs[adj.f] = true, true
 	}
-	a := novoApp(t, t.TempDir())
+	a := novoApp(t, bancoTeste(t))
 	for range 2000 {
 		_, name, _ := a.newVisitor()
 		if !validos[name] {

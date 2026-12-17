@@ -8,8 +8,6 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -19,8 +17,8 @@ import (
 )
 
 func TestAcessoECompartilhamento(t *testing.T) {
-	dir := t.TempDir()
-	a, err := openApp(dir)
+	dir := bancoTeste(t)
+	a, err := abrirApp(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,8 +66,8 @@ func TestAcessoECompartilhamento(t *testing.T) {
 	}
 	check(status(login("ana", "errada"), "GET", "/_convite", ""), 401, "senha errada")
 	check(status(ana, "POST", "/ana/hoje", "oi <b>"), 204, "ana cria")
-	if b, _ := os.ReadFile(filepath.Join(dir, "docs", "ana", "hoje.txt")); string(b) != "oi <b>" {
-		t.Errorf("arquivo = %q", b)
+	if b, _ := textoGravado(t, a, "ana/hoje"); b != "oi <b>" {
+		t.Errorf("texto gravado = %q", b)
 	}
 	// cada um só cria dentro do próprio usuário; mesmo nome em usuários diferentes não colide
 	check(status(bia, "POST", "/ana/novo", "x"), 403, "bia cria no espaço da ana")
@@ -83,8 +81,8 @@ func TestAcessoECompartilhamento(t *testing.T) {
 	check(status(ana, "POST", "/_share/ana/pessoal", "tipo=user&alvo=bia"), 200, "ana compartilha só o pai")
 	check(status(bia, "GET", "/ana/pessoal", ""), 200, "bia lê o pai")
 	check(status(bia, "GET", "/ana/pessoal/cpf", ""), 404, "compartilhar o pai não abre o filho")
-	if b, _ := os.ReadFile(filepath.Join(dir, "docs", "ana", "pessoal", "cpf.txt")); string(b) != "filho" {
-		t.Errorf("pessoal/cpf.txt = %q", b)
+	if b, _ := textoGravado(t, a, "ana/pessoal/cpf"); b != "filho" {
+		t.Errorf("ana/pessoal/cpf = %q", b)
 	}
 	check(status(bia, "GET", "/ana/hoje", ""), 404, "bia sem acesso lê")
 	check(status(bia, "POST", "/ana/hoje", "x"), 403, "bia sem acesso grava")
@@ -100,7 +98,7 @@ func TestAcessoECompartilhamento(t *testing.T) {
 	check(status(ana, "GET", "/..%2F..%2Fetc%2Fpasswd", ""), 404, "path traversal")
 	check(status(ana, "POST", "/a%2F..%2F..%2Fx", "x"), 404, "path traversal na gravação")
 	// renovação deslizante: sessão perto de vencer volta para 30 dias quando é usada
-	if _, err := a.db.Exec(`UPDATE sessions SET expires = ?`, time.Now().Add(time.Hour).Unix()); err != nil {
+	if _, err := a.db.Exec(`UPDATE sessions SET expires = $1`, time.Now().Add(time.Hour).Unix()); err != nil {
 		t.Fatal(err)
 	}
 	// a raiz responde 200 para todos: só a lista de documentos prova que há sessão
@@ -164,25 +162,22 @@ func TestAcessoECompartilhamento(t *testing.T) {
 	check(status(anon, "POST", "/publico/1/2/3/4/5", "fundo"), 204, "5 níveis de pasta")
 	check(status(anon, "POST", "/publico/1/2/3/4/5/6", "fundo"), 404, "6 níveis de pasta")
 	check(status(ana, "POST", "/ana/1/2/3/4/5/6", "fundo"), 404, "6 níveis no espaço do usuário")
-	if n, _ := countEntries(filepath.Join(dir, "docs", "publico")); n != 6 { // recado.txt + pastas 1..4 + 4/5.txt
-		t.Errorf("itens em /publico = %d, queria 6", n)
+	if n, _ := contarPublico(t, a); n != 7 { // publico, recado, 1/2/3/4/5 e as pastas 1..4
+		t.Errorf("itens em /publico = %d, queria 7", n)
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "docs", "publico", "recado.txt")); string(b) != "oi do caio" {
-		t.Errorf("publico/recado.txt = %q", b)
+	if b, _ := textoGravado(t, a, "publico/recado"); b != "oi do caio" {
+		t.Errorf("publico/recado = %q", b)
 	}
 	// área cheia: o documento novo entra e o editado há mais tempo sai, levando as pastas vazias
-	old := time.Now().Add(-time.Hour)
-	for _, p := range []string{"publico/1/2/3/4/5.txt", "publico/1/2/3/4", "publico/1/2/3", "publico/1/2", "publico/1"} {
-		os.Chtimes(filepath.Join(dir, "docs", p), old, old)
-	}
+	envelhecer(t, a, "publico/1/2/3/4/5", time.Now().Add(-time.Hour))
 	maxPublicoItems = 6
 	check(status(anon, "POST", "/publico/novo", "x"), 204, "doc novo com área cheia")
 	maxPublicoItems = 50000
-	if _, err := os.Stat(filepath.Join(dir, "docs", "publico", "1")); !os.IsNotExist(err) {
+	if temPasta(t, a, "publico/1") {
 		t.Error("o mais antigo (1/2/3/4/5) e suas pastas vazias deviam ter sido apagados")
 	}
-	if n, _ := countEntries(filepath.Join(dir, "docs", "publico")); n != 2 { // recado.txt + novo.txt
-		t.Errorf("itens em /publico depois da limpeza = %d, queria 2", n)
+	if n, _ := contarPublico(t, a); n != 3 { // publico, recado e novo
+		t.Errorf("itens em /publico depois da limpeza = %d, queria 3", n)
 	}
 	check(status(anon, "POST", "/_delete/publico/recado", ""), 401, "anônimo apaga em /publico")
 	check(status(ana, "POST", "/_delete/publico/recado", ""), 403, "ninguém é dono de /publico")
@@ -238,7 +233,7 @@ func TestAcessoECompartilhamento(t *testing.T) {
 }
 
 func TestStatic(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +274,7 @@ func TestStatic(t *testing.T) {
 }
 
 func TestPaginaCarregaScripts(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +323,7 @@ func TestPaginaCarregaScripts(t *testing.T) {
 
 // login, criar conta, mensagem e convite usam o mesmo cartão centralizado
 func TestTelasSimplesUsamCartao(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +401,7 @@ func TestTelasSimplesUsamCartao(t *testing.T) {
 
 // /_static/ sem ?v= revalida a cada carga (no-cache), mas com ETag do conteúdo embutido: sem mudança volta 304
 func TestStaticETag(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,17 +454,16 @@ func TestAbaSemAcessoSai(t *testing.T) {
 	}
 }
 
-// os totais guardados batem com a pasta depois de criar, sobrescrever e apagar; e o teto de bytes abre espaço.
+// os totais guardados batem com o banco depois de criar, sobrescrever e apagar; e o teto de bytes abre espaço.
 func TestPublicoTotais(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := filepath.Join(a.docsDir, publico)
 	confere := func(quando string) {
 		t.Helper()
-		if n, b := countEntries(root); n != a.pubItens || b != a.pubBytes {
-			t.Errorf("%s: pasta %d itens %d bytes, totais %d e %d", quando, n, b, a.pubItens, a.pubBytes)
+		if n, b := contarPublico(t, a); n != a.pubItens || b != a.pubBytes {
+			t.Errorf("%s: banco %d itens %d bytes, totais %d e %d", quando, n, b, a.pubItens, a.pubBytes)
 		}
 	}
 	grava := func(name, body string, at time.Time) {
@@ -477,7 +471,7 @@ func TestPublicoTotais(t *testing.T) {
 		if err := a.gravarPublico(name, []byte(body)); err != nil {
 			t.Fatal(name, err)
 		}
-		os.Chtimes(a.docPath(name), at, at)
+		envelhecer(t, a, name, at)
 	}
 	agora := time.Now()
 	grava("publico/a/b/c", strings.Repeat("x", 100), agora.Add(-3*time.Hour))
@@ -493,11 +487,11 @@ func TestPublicoTotais(t *testing.T) {
 	t.Cleanup(func() { maxPublicoBytes = old })
 	grava("publico/f", strings.Repeat("x", 50), agora) // 190 bytes: sai o mais antigo, a/b/c, e as pastas dele
 	confere("teto de bytes")
-	if _, err := os.Stat(filepath.Join(root, "a")); !os.IsNotExist(err) {
+	if temPasta(t, a, "publico/a") {
 		t.Error("o mais antigo e as pastas vazias deviam ter saído")
 	}
-	if _, err := os.Stat(filepath.Join(root, "f.txt")); err != nil {
-		t.Error(err)
+	if _, ok := textoGravado(t, a, "publico/f"); !ok {
+		t.Error("publico/f não foi gravado")
 	}
 	maxPublicoBytes = 10
 	if err := a.gravarPublico("publico/g", []byte(strings.Repeat("x", 11))); err == nil {
@@ -658,7 +652,7 @@ func TestSaveSessaoCaiDuranteOCorpo(t *testing.T) {
 	if st := <-fim; st != 401 {
 		t.Fatalf("status %d, queria 401", st)
 	}
-	if _, err := os.Stat(a.docPath("ana/lento")); !os.IsNotExist(err) {
+	if _, ok := textoGravado(t, a, "ana/lento"); ok {
 		t.Fatal("gravou com a sessão já revogada")
 	}
 }
@@ -759,12 +753,12 @@ func TestAdminApagaPublico(t *testing.T) {
 	if ce := closedWith(t, aba.c); ce.Code != 4000 {
 		t.Fatalf("aba fechou com %v", ce)
 	}
-	if _, err := os.Stat(filepath.Join(a.docsDir, publico, "pasta")); !os.IsNotExist(err) {
-		t.Error("arquivo e pasta deviam ter saído")
+	if temPasta(t, a, "publico/pasta") {
+		t.Error("documento e pasta deviam ter saído")
 	}
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	if n, b := countEntries(filepath.Join(a.docsDir, publico)); n != a.pubItens || b != a.pubBytes {
-		t.Errorf("pasta %d e %d, totais %d e %d", n, b, a.pubItens, a.pubBytes)
+	if n, b := contarPublico(t, a); n != a.pubItens || b != a.pubBytes {
+		t.Errorf("banco %d e %d, totais %d e %d", n, b, a.pubItens, a.pubBytes)
 	}
 }

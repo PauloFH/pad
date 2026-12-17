@@ -44,15 +44,15 @@ func runCLI(app *app, args []string, stdin io.Reader) error {
 			return err
 		}
 		if args[0] == "useradd" {
-			return exec1(db, `INSERT INTO users (name, hash) VALUES (?, ?)`, a[0], hash)
+			return exec1(db, `INSERT INTO users (name, hash) VALUES ($1, $2)`, a[0], hash)
 		}
-		if err := exec1(db, `UPDATE users SET hash = ? WHERE name = ?`, hash, a[0]); err != nil {
+		if err := exec1(db, `UPDATE users SET hash = $1 WHERE name = $2`, hash, a[0]); err != nil {
 			return err
 		}
 		// troca de senha é a resposta a uma conta invadida: quem entrou pode ter criado uma chave de máquina
 		for _, q := range []string{
-			`DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE name = ?)`,
-			`DELETE FROM mcp_maquinas WHERE user_id = (SELECT id FROM users WHERE name = ?)`,
+			`DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE name = $1)`,
+			`DELETE FROM mcp_maquinas WHERE user_id = (SELECT id FROM users WHERE name = $1)`,
 		} {
 			if _, err := db.Exec(q, a[0]); err != nil {
 				return err
@@ -60,20 +60,21 @@ func runCLI(app *app, args []string, stdin io.Reader) error {
 		}
 		return nil
 	case "userdel":
-		return exec1(db, `DELETE FROM users WHERE name = ?`, a[0])
+		return exec1(db, `DELETE FROM users WHERE name = $1`, a[0])
 	case "admin":
-		return exec1(db, `UPDATE users SET admin = 1 WHERE name = ?`, a[0])
+		return exec1(db, `UPDATE users SET admin = true WHERE name = $1`, a[0])
 	case "groupadd":
-		return exec1(db, `INSERT INTO groups (name) VALUES (?)`, a[0])
+		return exec1(db, `INSERT INTO groups (name) VALUES ($1)`, a[0])
 	case "groupdel":
-		return exec1(db, `DELETE FROM groups WHERE name = ?`, a[0])
+		return exec1(db, `DELETE FROM groups WHERE name = $1`, a[0])
 	case "join":
-		return exec1(db, `INSERT OR IGNORE INTO members SELECT g.id, u.id FROM groups g, users u WHERE g.name = ? AND u.name = ?`, a[0], a[1])
+		return exec1(db, `INSERT INTO members (group_id, user_id) SELECT g.id, u.id FROM groups g, users u
+			WHERE g.name = $1 AND u.name = $2 ON CONFLICT DO NOTHING`, a[0], a[1])
 	case "leave":
-		return exec1(db, `DELETE FROM members WHERE group_id = (SELECT id FROM groups WHERE name = ?)
-			AND user_id = (SELECT id FROM users WHERE name = ?)`, a[0], a[1])
+		return exec1(db, `DELETE FROM members WHERE group_id = (SELECT id FROM groups WHERE name = $1)
+			AND user_id = (SELECT id FROM users WHERE name = $2)`, a[0], a[1])
 	}
-	lines, err := names(db, `SELECT u.name || COALESCE(': ' || group_concat(g.name, ', '), '') FROM users u
+	lines, err := names(db, `SELECT u.name || COALESCE(': ' || string_agg(g.name, ', ' ORDER BY g.name), '') FROM users u
 		LEFT JOIN members m ON m.user_id = u.id LEFT JOIN groups g ON g.id = m.group_id
 		GROUP BY u.id ORDER BY u.name`)
 	if err != nil {
