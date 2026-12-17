@@ -33,6 +33,7 @@ var (
 	errSemConversa    = falha("conversa não encontrada")
 	errMsgGrande      = falha("mensagem passa de " + tamanho(maxMensagem))
 	errMsgVazia       = falha("mensagem vazia")
+	errMsgNul         = falha("mensagem com caractere nulo")
 	errNomeInvalido   = falha("nome inválido (use minúsculas, números, - e _)")
 )
 
@@ -44,12 +45,13 @@ type consulta interface {
 
 // Travas da conversa, para conversaID numa transação. Os ids das mensagens saem de uma sequência e, entre
 // transações, podem confirmar fora de ordem: sem trava, uma mensagem de id menor confirmada depois de outra
-// ficaria atrás de um lido que já passou dela, e o agente nunca a receberia. Quem grava pega a conversa
-// FOR UPDATE; quem lê e marca o lido, FOR SHARE. Assim nenhuma gravação confirma entre a leitura e o lido, e
-// cada mensagem nova tem id maior que todas as já confirmadas na conversa.
+// ficaria atrás de um lido que já passou dela, e o agente nunca a receberia. Quem grava e quem lê e marca o
+// lido pegam a conversa FOR UPDATE: nenhuma gravação confirma entre a leitura e o lido, cada mensagem nova tem
+// id maior que todas as já confirmadas na conversa, e duas leituras juntas do mesmo apelido não recebem as
+// mesmas mensagens (no SQLite, a transação de escritor único fazia isso).
 const (
 	semTrava   = ""
-	paraLer    = " FOR SHARE"
+	paraLer    = " FOR UPDATE"
 	paraGravar = " FOR UPDATE"
 )
 
@@ -73,6 +75,9 @@ func validarMensagem(m mensagem) error {
 	}
 	if len(m.Texto) > maxMensagem {
 		return errMsgGrande
+	}
+	if strings.ContainsRune(m.Texto, 0) { // o TEXT do PostgreSQL não guarda NUL
+		return errMsgNul
 	}
 	return nil
 }
@@ -194,17 +199,20 @@ func (a *app) mensagens(uid int64, conversa string, depois int64) ([]mensagem, e
 	return lerMensagens(a.db, cid, depois, "")
 }
 
-// lidoPor põe em dia o lido de quem leu pelo navegador; é pelo login, que o apresentar nunca dá a um agente.
-// Sem trava: a gravação em curso, se houver, terá id maior que o MAX(id) visto aqui e conta como não lida.
-func (a *app) lidoPor(uid int64, conversa, login string) error {
+// lidoPor põe em dia o lido de quem leu pelo navegador até ate, a última mensagem que ele recebeu: uma que
+// chegou depois continua não lida. É pelo login, que o apresentar nunca dá a um agente.
+func (a *app) lidoPor(uid int64, conversa, login string, ate int64) error {
 	cid, err := conversaID(a.db, uid, conversa, semTrava)
 	if err != nil {
 		return err
 	}
-	return marcarLido(a.db, cid, login)
+	_, err = a.db.Exec(`INSERT INTO mcp_lido (conversa_id, apelido, ate) VALUES ($1, $2, $3)
+		ON CONFLICT (conversa_id, apelido) DO UPDATE SET ate = GREATEST(mcp_lido.ate, excluded.ate)`, cid, login, ate)
+	return err
 }
 
-// marcarLido leva o lido do apelido até a última mensagem confirmada; nunca volta atrás.
+// marcarLido leva o lido do apelido até a última mensagem confirmada; nunca volta atrás. Quem chama segura a
+// conversa paraLer: nenhuma mensagem confirma entre a leitura e esta marca.
 func marcarLido(q consulta, cid int64, apelido string) error {
 	_, err := q.Exec(`INSERT INTO mcp_lido (conversa_id, apelido, ate)
 		VALUES ($1, $2, (SELECT COALESCE(MAX(id), 0) FROM mcp_mensagens WHERE conversa_id = $1))

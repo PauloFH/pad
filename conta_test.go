@@ -205,8 +205,19 @@ func TestApagarTudoNomeForaDaRegra(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.apagarTudo(1, "publico"); err == nil {
+	// a conta existe de verdade, com texto na área pública: a regra do nome é o que a protege
+	var uid int64
+	if err := a.db.QueryRow(`INSERT INTO users (name, hash) VALUES ('publico', 'x') RETURNING id`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.gravarPublico("publico/mural", []byte("de todos")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.apagarTudo(uid, "publico"); err == nil {
 		t.Error("apagou a conta publico")
+	}
+	if s, ok := textoGravado(t, a, "publico/mural"); !ok || s != "de todos" {
+		t.Errorf("a área pública mudou: %q %v", s, ok)
 	}
 }
 

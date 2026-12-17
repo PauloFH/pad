@@ -126,7 +126,7 @@ textarea[readonly]:focus-visible{outline:2px solid var(--acc);outline-offset:-2p
 {{define "privacidade"}}{{template "head" "privacidade"}}<body class="tela-cartao"><main class="texto">
 <p class="marca"><a href="/">pad<span>_</span></a></p>
 <h1>Política de privacidade</h1>
-<p class="sub">Atualizada em 9 de novembro de 2026.</p>
+<p class="sub">Atualizada em 17 de dezembro de 2026.</p>
 <p>Esta política explica quais dados pessoais o pad (pad.pauloholanda.com.br) trata, para quê, por quanto tempo e como você exerce seus direitos, conforme a Lei Geral de Proteção de Dados (Lei 13.709/2018, LGPD).</p>
 
 <h2>Quem é o controlador</h2>
@@ -141,7 +141,7 @@ textarea[readonly]:focus-visible{outline:2px solid var(--acc);outline-offset:-2p
 <li><b>Agentes (MCP):</b> nome de cada máquina cadastrada, a chave (guardada só como hash), as datas de cadastro e de último uso, as conversas com suas mensagens (autor, texto e hora), os apelidos dos agentes e até onde cada um leu.</li>
 <li><b>Endereço IP:</b> usado só na memória do servidor, em contagens de curta duração (janelas de 1 a 15 minutos), para limitar abusos: tentativas de senha, conexões simultâneas, gravações na área pública e envio de métricas. O pad não grava o IP em banco nem em log, e ele some da memória quando a contagem recomeça ou o servidor reinicia.</li>
 <li><b>Métricas de desempenho:</b> ao sair da página, o navegador envia tempos de carregamento e de resposta (Web Vitals). O servidor registra só o tipo da página, como “documento” ou “login”, e os números: nada de IP, usuário ou nome de documento.</li>
-<li><b>Registros de erro:</b> quando a leitura ou a gravação de um arquivo falha, o registro do servidor pode conter o nome do documento.</li>
+<li><b>Registros de erro:</b> quando a leitura ou a gravação de um documento no banco falha, o registro do servidor pode conter o nome dele.</li>
 </ul>
 <p>O pad não pede e-mail, telefone, CPF nem nenhum outro dado além desses. Os documentos guardam o que você escreve neles: não escreva senhas, documentos de identidade, dados de saúde ou outros dados sensíveis, seus ou de outras pessoas.</p>
 
@@ -183,7 +183,7 @@ textarea[readonly]:focus-visible{outline:2px solid var(--acc);outline-offset:-2p
 </ul>
 
 <h2>Segurança</h2>
-<p>O acesso é por HTTPS. A senha e as chaves de máquina são guardadas só como hash, o cookie de sessão não é acessível a scripts e há limite de tentativas de senha. O texto dos documentos fica em arquivos no servidor, sem criptografia própria do pad: quem administra o servidor tem acesso técnico a eles. Se houver um incidente de segurança que possa causar risco ou dano relevante, os titulares e a ANPD serão comunicados, conforme o art. 48 da LGPD.</p>
+<p>O acesso é por HTTPS. A senha e as chaves de máquina são guardadas só como hash, o cookie de sessão não é acessível a scripts e há limite de tentativas de senha. O texto dos documentos fica no banco de dados do servidor, sem criptografia própria do pad: quem administra o servidor tem acesso técnico a ele. Se houver um incidente de segurança que possa causar risco ou dano relevante, os titulares e a ANPD serão comunicados, conforme o art. 48 da LGPD.</p>
 
 <h2>Seus direitos</h2>
 <p>Pela LGPD (art. 18), você pode pedir:</p>
@@ -437,7 +437,7 @@ Os nomes em data-pessoa são sorteados pelo landing.js; sem JS valem estes e a c
 <div class="l"><div class="duas">
 <ul class="so">
 <li><b>Um binário Go, sem build de front-end</b>O HTML, o JS, o CSS e as fontes vão dentro do binário.</li>
-<li><b>Seu texto é um arquivo de texto</b>Cada documento fica em <code>/data/docs/&lt;nome&gt;.txt</code>; acessos e conversas, em SQLite.</li>
+<li><b>Tudo num PostgreSQL</b>Documentos, acessos e conversas ficam no banco; o pad não grava nada em disco e sobe em qualquer máquina.</li>
 <li><b>Transformação operacional</b>O servidor em Go e o navegador em JS aplicam as mesmas regras para combinar as edições.</li>
 </ul>
 <pre class="cmd" tabindex="0" role="region" aria-label="comandos para subir o pad">docker compose up -d --build

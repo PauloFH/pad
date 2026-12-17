@@ -69,6 +69,8 @@ type app struct {
 	// serializa salvar/apagar: sem isso, um autosave em curso recria o texto de um doc recém-apagado.
 	// Basta dentro do processo porque só um servidor usa o banco por vez (a trava do servidor, em db.go).
 	writeMu sync.Mutex
+	// geracao é o número deste servidor (novaGeracao); 0 no CLI e nos testes
+	geracao int64
 	// totais de /publico, medidos na primeira gravação; sob writeMu
 	pubMedido bool
 	pubItens  int
@@ -111,6 +113,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if a.geracao, err = novaGeracao(ctx, a.db); err != nil {
+		log.Fatal(err)
+	}
 	perdeu := make(chan error, 1)
 	vctx, pararVigia := context.WithCancel(ctx)
 	go t.vigiar(vctx, 30*time.Second, perdeu)
@@ -137,7 +142,11 @@ func main() {
 		log.Print(err)
 	}
 	a.hub.closeAll(sctx)
-	a.hub.flushAll()
+	// sem a trava, outro servidor pode ter gravado texto mais novo: o que está na memória não cobre nada
+	// (a geração recusaria a gravação de qualquer jeito)
+	if falhou == nil {
+		a.hub.flushAll()
+	}
 	t.soltar() // só depois de gravar: o próximo servidor lê o que este deixou
 	log.Print("pad encerrado")
 	if falhou != nil {
@@ -653,10 +662,16 @@ func (a *app) persistir(name string, body []byte) error {
 	if isPublico(name) {
 		return a.gravarPublico(name, body)
 	}
-	_, err := a.db.Exec(`WITH d AS (UPDATE docs SET updated = $2 WHERE name = $1 RETURNING name)
-		INSERT INTO textos (nome, corpo, atualizado) SELECT name, $3, $2 FROM d
-		ON CONFLICT (nome) DO UPDATE SET corpo = excluded.corpo, atualizado = excluded.atualizado`,
-		name, time.Now().Unix(), body)
+	var gravou, servidorOK bool
+	err := a.db.QueryRow(`WITH ok AS (SELECT `+geracaoOK(4)+` AS ok),
+		d AS (UPDATE docs SET updated = $2 WHERE name = $1 AND (SELECT ok FROM ok) RETURNING name),
+		t AS (INSERT INTO textos (nome, corpo, atualizado) SELECT name, $3, $2 FROM d
+			ON CONFLICT (nome) DO UPDATE SET corpo = excluded.corpo, atualizado = excluded.atualizado RETURNING 1)
+		SELECT EXISTS (SELECT 1 FROM t), (SELECT ok FROM ok)`,
+		name, time.Now().Unix(), body, a.geracao).Scan(&gravou, &servidorOK)
+	if err == nil && !servidorOK {
+		err = errOutroServidor
+	}
 	return err
 }
 
@@ -1108,10 +1123,14 @@ func (a *app) gravarPublico(name string, body []byte) error {
 			return err
 		}
 	}
-	if _, err := a.db.Exec(`INSERT INTO textos (nome, corpo, atualizado) VALUES ($1, $2, $3)
+	res, err := a.db.Exec(`INSERT INTO textos (nome, corpo, atualizado) SELECT $1, $2, $3 WHERE `+geracaoOK(4)+`
 		ON CONFLICT (nome) DO UPDATE SET corpo = excluded.corpo, atualizado = excluded.atualizado`,
-		name, body, time.Now().Unix()); err != nil {
+		name, body, time.Now().Unix(), a.geracao)
+	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errOutroServidor
 	}
 	if !existia {
 		a.pubItens += 1 + pastas
