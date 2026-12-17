@@ -3,7 +3,10 @@ name: ci
 on:
   push:
     branches: [main]
+  # PRs só testam. A imagem de um PR (para validar em produção antes do merge) exige o rótulo
+  # publicar-imagem, que só quem tem escrita no repositório põe; o deploy fica só na main.
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
@@ -21,6 +24,9 @@ jobs:
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - run: go vet ./...
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+      # a ferramenta da migração do SQLite fica num módulo à parte, para o pad não depender do SQLite
+      - run: go vet ./... && go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+        working-directory: tools/migrar-sqlite
 
   # contra um PostgreSQL de verdade, da mesma versão do banco/pg do cluster; cada teste usa um schema próprio
   test:
@@ -47,22 +53,30 @@ jobs:
           go-version: "1.26"
           check-latest: true
       - run: go test -race -count=1 ./...
+      - run: go test -race -count=1 ./...
+        working-directory: tools/migrar-sqlite
       - run: node --test static/*.test.js
 
   # imagem do commit para amd64 e arm64: o pod sobe em qualquer nó do k3s
   imagem:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(github.event.pull_request.labels.*.name, 'publicar-imagem'))
     runs-on: ubuntu-latest
     # uma publicação por vez, na ordem dos pushes: um build antigo não regrava o :main depois do novo
     concurrency:
-      group: imagem-main
+      group: imagem-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       contents: read
       packages: write
     steps:
+      # num PR, o commit do próprio PR, não o merge sintético com a base: a tag é esse commit
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -76,9 +90,10 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           pull: true
+          # o :main só sai da main; um PR publica só o próprio commit
           tags: |
-            ghcr.io/paulofh/pad:${{ github.sha }}
-            ghcr.io/paulofh/pad:main
+            ghcr.io/paulofh/pad:${{ github.event.pull_request.head.sha || github.sha }}
+            ${{ github.event_name == 'push' && 'ghcr.io/paulofh/pad:main' || '' }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
   deploy:

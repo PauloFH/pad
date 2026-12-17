@@ -36,7 +36,8 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
 	;;
 conferir)
 	for _ in 1 2 3 4 5 6 7 8 9 10; do
-		code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve pad.pauloholanda.com.br:443:127.0.0.1 https://pad.pauloholanda.com.br/_login) || code=000
+		# pelo caminho de quem usa: o DNS público e a entrada única do cluster, com o certificado conferido
+		code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' https://pad.pauloholanda.com.br/_login) || code=000
 		[ "$code" = 200 ] && exit 0
 		sleep 3
 	done

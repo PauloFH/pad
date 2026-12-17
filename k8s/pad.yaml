@@ -48,8 +48,9 @@ spec:
       message: "no namespace pad só roda imagem ghcr.io/paulofh/pad"
     # O Pod Security só barra o pod: sem estas regras, um Deployment alterado seria aceito e
     # derrubaria o pad (o Recreate tira o pod atual e o novo é recusado). Aqui a mudança nem entra.
-    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'pad-dados')"
-      message: "no namespace pad o único volume é o pad-dados"
+    # O pad guarda tudo no banco/pg: nenhum pod do namespace monta volume.
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.size() == 0"
+      message: "no namespace pad nenhum pod monta volume"
     - expression: >-
         !(has(variables.spec.hostNetwork) && variables.spec.hostNetwork) &&
         !(has(variables.spec.hostPID) && variables.spec.hostPID) &&
@@ -186,36 +187,6 @@ spec:
   policyName: pad-deploy-so-imagem
   validationActions: [Deny]
 ---
-# Os dados continuam em /srv/pad na vpsarm, agora como volume persistente: o pod não precisa
-# montar pasta do host (o que o Pod Security "restricted" proíbe). Retain: apagar o PVC não apaga nada.
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: pad-dados
-spec:
-  capacity: {storage: 5Gi}
-  accessModes: [ReadWriteOnce]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: ""
-  claimRef: {namespace: pad, name: pad-dados}
-  local: {path: /srv/pad}
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - {key: kubernetes.io/hostname, operator: In, values: [vpsarm]}
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: pad-dados
-  namespace: pad
-spec:
-  storageClassName: ""
-  volumeName: pad-dados
-  accessModes: [ReadWriteOnce]
-  resources: {requests: {storage: 5Gi}}
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -223,8 +194,9 @@ metadata:
   namespace: pad
   labels: {app: pad}
 spec:
+  # Uma réplica: a edição ao vivo (hub do WebSocket e OT) fica na memória do processo. Recreate: o pod
+  # atual sai antes de o novo entrar; e o pad novo ainda espera a trava do banco que o anterior segura.
   replicas: 1
-  # SQLite: nunca dois processos no mesmo banco, nem por um instante na troca de versão
   strategy: {type: Recreate}
   selector:
     matchLabels: {app: pad}
@@ -232,10 +204,17 @@ spec:
     metadata:
       labels: {app: pad}
     spec:
-      # A imagem roda em arm64 e amd64, mas os dados ficam no disco da vpsarm (/srv/pad):
-      # em outro nó o pad subiria com o banco vazio. Só sai daqui com armazenamento compartilhado.
-      nodeSelector:
-        kubernetes.io/hostname: vpsarm
+      # Sem disco próprio (tudo no banco/pg), o pad sobe em qualquer nó, arm64 ou amd64. Prefere os
+      # grandes; os micro (1 GB, com taint) ficam de reserva se os grandes caírem.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - {key: tamanho, operator: In, values: [grande]}
+      tolerations:
+        - {key: tamanho, operator: Equal, value: micro, effect: NoSchedule}
       automountServiceAccountToken: false
       enableServiceLinks: false
       securityContext:
@@ -250,6 +229,10 @@ spec:
             - {name: TZ, value: America/Sao_Paulo}
             # abaixo do limite de memória: o coletor do Go não conhece o teto do contêiner
             - {name: GOMEMLIMIT, value: 900MiB}
+            # postgres://pad:<senha>@10.43.100.30:5432/pad?sslmode=require, criado na VPS (README, Produção)
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: pad-banco, key: DATABASE_URL}
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:
@@ -267,13 +250,7 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
-          volumeMounts:
-            - {name: dados, mountPath: /data}
-      volumes:
-        - name: dados
-          persistentVolumeClaim: {claimName: pad-dados}
 ---
-# IP fixo: a ponte do Traefik (compose.ponte.yaml) aponta para ele.
 apiVersion: v1
 kind: Service
 metadata:
@@ -287,10 +264,10 @@ spec:
     - {name: http, port: 80, targetPort: http}
 ---
 # O pad confia no X-Real-Ip que recebe (limites de login por IP): só o caminho do proxy fala com ele.
-# Entra pelo Traefik do cluster (namespace entrada, na conta2-arm) e pelas sondas do kubelet da
-# própria vpsarm (10.42.0.1); pods de outros namespaces e de outros nós ficam de fora.
-# A ponte antiga (rede Docker do Traefik do pathoplay, 172.18.0.0/16) segue liberada até o DNS do
-# pad apontar para a entrada nova; depois ela sai.
+# Entra pelo Traefik do cluster (namespace entrada, na conta2-arm) e pelas sondas do kubelet. O kubelet
+# sonda o pod pelo gateway da rede de pods do próprio nó (10.42.<n>.1, o .1 do podCIDR de cada nó):
+# um por nó, porque o pad pode estar em qualquer um. Nó novo no cluster: acrescente o .1 dele aqui.
+# Pods de outros namespaces ficam de fora.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -303,7 +280,11 @@ spec:
     - from:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: entrada}}
           podSelector: {matchLabels: {app.kubernetes.io/name: traefik}}
-        - ipBlock: {cidr: 10.42.0.1/32}
-        - ipBlock: {cidr: 172.18.0.0/16}
+        - ipBlock: {cidr: 10.42.0.1/32}  # vpsarm
+        - ipBlock: {cidr: 10.42.1.1/32}  # code-reviewer
+        - ipBlock: {cidr: 10.42.2.1/32}  # git
+        - ipBlock: {cidr: 10.42.6.1/32}  # conta2-arm
+        - ipBlock: {cidr: 10.42.8.1/32}  # conta2-micro-1
+        - ipBlock: {cidr: 10.42.10.1/32} # conta2-micro-2
       ports:
         - {port: 8080, protocol: TCP}

@@ -8,9 +8,13 @@ Oito temas (Grafite, Madrugada, Café, Floresta, Papel, Céu, Areia e Alto contr
 
 Edição ao vivo: várias pessoas podem abrir o mesmo documento ao mesmo tempo. Quem está na página aparece em bolhas, cada uma com a sua cor, e o cursor e a seleção dos outros aparecem no texto com essa cor. O trecho que alguém selecionou fica travado para os demais e é liberado quando essa pessoa fica 30 s parada. No menu das bolhas dá para seguir alguém e acompanhar o que ele vê. No `/publico` quem tem conta aparece com o nome da conta e quem entra sem login ganha um nome engraçado. O Ctrl+Z desfaz só as suas mudanças. Enquanto há alguém conectado, o `POST` antigo do documento é recusado com 409.
 
-- Acessos, grupos e sessões: SQLite em `/data/pad.db`
-- Máquinas, conversas e mensagens: SQLite em `/data/pad.db`
-- Texto dos documentos: `/data/docs/<nome>.txt`
+Tudo fica no PostgreSQL de `DATABASE_URL` (o pad não grava nada em disco):
+
+- Acessos, grupos e sessões: tabelas `users`, `groups`, `members`, `sessions`, `invites`, `docs` e os compartilhamentos
+- Máquinas, conversas e mensagens: tabelas `mcp_*`
+- Texto dos documentos, inclusive os de `/publico`: tabela `textos`, um texto por documento, com a data da última gravação
+
+O esquema está em `esquema.sql`, que o pad roda a cada início (só cria o que falta).
 
 ## Agentes (MCP)
 
@@ -82,13 +86,16 @@ O HTML, o CSS, o JS e o JSON saem em gzip, e o JS e o CSS vêm com `?v=<hash>` n
 `/_privacidade` e `/_termos` (templates `privacidade` e `termos` no `templates.html`) descrevem o que o código coleta, guarda e por quanto tempo, e saem linkados na barra de status, no login e no criar conta. Ao mudar o que se coleta (tabela nova, log, cookie, chave no localStorage, terceiro) ou a retenção (backups, rotação de log), mude o texto e a data deles. Quem tem conta se apaga sozinho em **apagar conta** (`/_conta/apagar`, pede a senha). Um pedido por e-mail de quem não consegue entrar se atende com o pad parado, porque o servidor guarda na memória os documentos abertos e não veria a exclusão:
 
 ```sh
-sudo k3s kubectl -n pad scale deploy/pad --replicas=0
-sudo k3s kubectl -n pad wait --for=delete pod -l app=pad --timeout=120s
-docker run --rm -it --network none -u 65534:65534 -v /srv/pad:/data ghcr.io/paulofh/pad:main apagar-tudo NOME  # o ENTRYPOINT já é /pad; pede o nome de novo
-sudo k3s kubectl -n pad scale deploy/pad --replicas=1
+K="sudo k3s kubectl"
+$K -n pad scale deploy/pad --replicas=0
+$K -n pad wait --for=delete pod -l app=pad --timeout=120s
+# a senha do banco vai do Secret direto para o contêiner, sem passar pela tela; o ENTRYPOINT já é /pad
+DATABASE_URL="$($K -n pad get secret pad-banco -o jsonpath='{.data.DATABASE_URL}' | base64 -d)" \
+  docker run --rm -it -e DATABASE_URL ghcr.io/paulofh/pad:main apagar-tudo NOME  # pede o nome de novo
+$K -n pad scale deploy/pad --replicas=1
 ```
 
-Os dois caminhos apagam a conta, os documentos e, em cascata, sessões, compartilhamentos, participação em grupos, convites, máquinas e conversas. O servidor segura o `pad.lock` da pasta de dados enquanto roda, e o `apagar-tudo` recusa se ele estiver preso: esquecer o `stop` não apaga nada por baixo do pad no ar. Se a remoção da pasta `docs/<nome>/` falhar depois de a conta sair, o log diz o caminho para apagar à mão. Os 7 backups em `~/pad-backups` guardam os dados até saírem da rotação. O proxy (Traefik da stack pathoplay) roda sem `--accesslog`, e a ponte até o cluster (`ponte/haproxy.cfg`) não tem `log`: se isso mudar, a política precisa dizer que eles registram IPs.
+Os dois caminhos apagam, numa transação, a conta, os documentos e os textos deles e, em cascata, sessões, compartilhamentos, participação em grupos, convites, máquinas e conversas. O servidor segura uma trava no banco (`pg_advisory_lock`) enquanto roda, e o `apagar-tudo` recusa se ela estiver presa: esquecer o `scale` não apaga nada por baixo do pad no ar. As cópias de segurança do banco/pg (veja Backup) guardam os dados por até 15 dias. O proxy (o Traefik da entrada única do cluster) roda sem access log: se isso mudar, a política precisa dizer que ele registra IPs.
 
 ## Administrar
 
@@ -117,45 +124,51 @@ O `~/pad-deploy-ssh.sh` da VPS é uma cópia do `deploy-ssh.sh` e não é atuali
 
 ### No cluster k3s
 
-O pad roda no k3s (`k8s/pad.yaml`). O job `imagem` do CI publica `ghcr.io/paulofh/pad:<commit>` para amd64 e arm64, e o `deploy.sh` confere que as duas existem antes de parar qualquer coisa. A imagem roda em qualquer nó, mas o pod fica preso à vpsarm (`nodeSelector`), porque o SQLite mora no disco dela, em `/srv/pad`: só sai de lá com armazenamento compartilhado entre os nós.
+O pad roda no k3s (`k8s/pad.yaml`). O job `imagem` do CI publica `ghcr.io/paulofh/pad:<commit>` para amd64 e arm64, e o `deploy.sh` confere que as duas existem antes de trocar a imagem. Sem disco próprio, o pod sobe em qualquer nó: prefere os `tamanho=grande` (vpsarm e conta2-arm) e tolera os micro. Uma réplica só, porque a edição ao vivo fica na memória; o `Recreate` tira o pod atual antes de subir o novo, e o novo ainda espera a trava do banco que o anterior segura.
 
-O HTTPS continua no Traefik da stack pathoplay, que só enxerga contêineres Docker. A ponte (`compose.ponte.yaml`, um HAProxy em modo TCP) leva as regras do pad e repassa cada conexão, WebSocket incluído, ao Service do pad no IP fixo `10.43.100.10`.
+O banco é o `pad` no banco/pg do cluster (CloudNativePG, `10.43.100.30:5432`), com o usuário `pad`; a `DATABASE_URL` fica no Secret `pad-banco`. O HTTPS fica no Traefik da entrada única do cluster (`infra-k3s/entrada`), que manda ao Service do pad.
 
-Preparação, uma vez na vpsarm (o deploy não reaplica estes arquivos; ao mudá-los aqui, aplique de novo):
+Preparação, uma vez na vpsarm (o deploy não reaplica estes arquivos; ao mudá-los aqui, aplique de novo). A senha é gerada na VPS e vai do Secret do banco ao do pad sem aparecer na tela:
 
 ```sh
-sudo k3s kubectl apply -f k8s/pad.yaml -f k8s/deploy-rbac.yaml
-sh k8s/kubeconfig-deploy.sh # ~/.kube/pad-deploy.yaml: a conta do deploy só mexe no Deployment do pad
+K="sudo k3s kubectl"
+# usuário e banco no banco/pg: Secret banco/pg-pad e o role pad (infra-k3s, "Dar um banco a um app")
+# pela entrada padrão (printf é do próprio shell): a URL com a senha não aparece nos argumentos de processo
+printf 'postgres://pad:%s@10.43.100.30:5432/pad?sslmode=require' "$($K -n banco get secret pg-pad -o jsonpath='{.data.password}' | base64 -d)" |
+  $K -n pad create secret generic pad-banco --from-file=DATABASE_URL=/dev/stdin
+$K apply -f k8s/pad.yaml -f k8s/deploy-rbac.yaml
+sh k8s/kubeconfig-deploy.sh # ~/.kube/pad-deploy.yaml: a conta do deploy só troca a imagem do pad
 ```
 
-A rotação de log que a política de privacidade promete (até 30 MB) vem do kubelet da vpsarm: `container-log-max-size=10Mi` e `container-log-max-files=3` em `/etc/rancher/k3s/config.yaml`.
+A senha do `pg-pad` é hexadecimal (`openssl rand -hex 24`): base64 traria `/`, `+` e `=`, que quebram a URL. O TLS até o banco não confere o certificado; entre os nós o tráfego já vai pelo Tailscale.
+
+A rotação de log que a política de privacidade promete (até 30 MB) vem do kubelet de cada nó: `container-log-max-size=10Mi` e `container-log-max-files=3` em `/etc/rancher/k3s/config.yaml`.
 
 ## Backup
 
-Na vpsarm os dados ficam em `/srv/pad` (fora dos volumes do Docker e do cluster, para nenhuma limpeza alcançá-los). Cada deploy (`deploy.sh`) para o serviço, grava `~/pad-backups/pad-<data>.tgz` sem a área `/publico` e guarda os 7 últimos; a saída fica em `~/pad-deploy.log`. Se o backup falhar ou vier sem o banco, a versão atual volta ao ar e o deploy para. Os arquivos têm os documentos privados e os hashes de senha: guarde uma cópia fora da VPS, com o mesmo cuidado.
+Os dados estão no banco/pg, que o CloudNativePG copia para o Garage do cluster: backup contínuo do WAL e uma cópia completa por dia, às 03:00, guardados por 14 dias (`infra-k3s/cluster/20-banco.yaml`). Dá para voltar o banco a qualquer instante dessa janela; a restauração é do cluster `pg` inteiro, então combine com os outros apps dele. O deploy não faz cópia própria.
 
-Para um backup fora do deploy, pare o serviço antes, para o SQLite não ser copiado no meio de uma escrita:
-
-```sh
-sudo k3s kubectl -n pad scale deploy/pad --replicas=0
-sudo k3s kubectl -n pad wait --for=delete pod -l app=pad --timeout=120s
-sudo tar czf pad-backup.tgz -C /srv/pad .
-sudo k3s kubectl -n pad scale deploy/pad --replicas=1
-```
-
-Para restaurar, com o serviço parado, extraia numa pasta vazia: extrair por cima deixaria documentos criados depois do backup e um `pad.db-wal` que não combina com o banco. O backup não traz o `/publico`; devolva a pasta antiga se quiser mantê-lo.
+Para uma cópia só do pad, sem parar nada (o `pg_dump` lê um retrato consistente):
 
 ```sh
-sudo mv /srv/pad /srv/pad.antes
-sudo mkdir /srv/pad
-sudo tar xzf ~/pad-backups/pad-<data>.tgz -C /srv/pad
-sudo mv /srv/pad.antes/docs/publico /srv/pad/docs/ # opcional
+sudo k3s kubectl -n banco exec pg-1 -c postgres -- pg_dump -Fc -d pad > pad-$(date +%Y%m%d).dump
 ```
+
+O arquivo tem os documentos privados e os hashes de senha: guarde com o mesmo cuidado. Para restaurar num banco vazio, `pg_restore --no-owner -d <url>`.
+
+### Migração do SQLite (dezembro de 2026)
+
+Até a versão `f5479fc` o pad guardava tudo num SQLite (`/srv/pad/pad.db`) e em arquivos (`/srv/pad/docs`) no disco da vpsarm. O `tools/migrar-sqlite` (módulo à parte, para o pad não depender do SQLite) copia uma cópia dessa pasta, feita com o pad parado, para o Postgres, com os mesmos ids, hashes de senha, sessões e chaves, e confere linha a linha e texto a texto. A pasta antiga ficou na vpsarm para um rollback.
 
 ## Desenvolver
 
+Os testes que usam banco precisam de um PostgreSQL em `TEST_DATABASE_URL`; cada teste cria um schema próprio e o apaga no fim. Sem a variável eles pulam; no CI (`CI` definida), falham.
+
 ```sh
+docker compose up -d postgres
+export TEST_DATABASE_URL='postgres://pad:pad@127.0.0.1:5432/pad?sslmode=disable'
 go test ./...
+(cd tools/migrar-sqlite && go test ./...)
 node --test static/*.test.js
-PAD_DATA=./data go run .
+DATABASE_URL="$TEST_DATABASE_URL" go run .
 ```

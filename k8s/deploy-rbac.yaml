@@ -20,10 +20,6 @@ rules:
     resources: [deployments]
     resourceNames: [pad]
     verbs: [get, patch]
-  - apiGroups: [apps]
-    resources: [deployments/scale]
-    resourceNames: [pad]
-    verbs: [get, patch, update]
   # rollout status acompanha por watch; só leitura e só neste namespace
   - apiGroups: [apps]
     resources: [deployments, replicasets]
