@@ -34,8 +34,13 @@ import (
 	_ "modernc.org/sqlite"             // driver "sqlite", sem CGo
 )
 
-// travaEsquema é a mesma trava do pad (db.go): os dois nunca criam o esquema ao mesmo tempo.
-const travaEsquema = 0x7061640002
+// As mesmas travas do pad (db.go): a do servidor fica com a migração do começo ao fim, para nenhum pad subir
+// no destino (e guardar a chave de visitante antiga, ou gravar) no meio da cópia; a do esquema evita que os
+// dois criem o esquema ao mesmo tempo.
+const (
+	travaServidor = 0x7061640001
+	travaEsquema  = 0x7061640002
+)
 
 func main() {
 	if len(os.Args) != 3 {
@@ -55,11 +60,12 @@ func main() {
 	}
 }
 
-// documento é um arquivo de docs/ que vira linha de textos.
+// documento é um arquivo de docs/ que vira linha de textos. O corpo é lido só na hora de gravar, um por vez:
+// /publico pode chegar a 1 GB. hash é o do que foi gravado, para a conferência.
 type documento struct {
-	nome       string
-	corpo      []byte
-	atualizado int64
+	nome, caminho string
+	atualizado    int64
+	hash          [sha256.Size]byte
 }
 
 // relatorio conta o que ficou de fora da pasta docs/, sem nomes.
@@ -75,9 +81,16 @@ func migrar(ctx context.Context, pasta, esquema, databaseURL string, saida io.Wr
 		return errors.New("DATABASE_URL é obrigatória")
 	}
 	banco := filepath.Join(pasta, "pad.db")
-	if _, err := os.Stat(banco); err != nil {
+	if err := conferirWAL(banco); err != nil {
+		return fmt.Errorf("origem: %w", err)
+	}
+	// o SQLite grava no banco ao abrir (recupera o WAL) e ao fechar (checkpoint, que apaga o -wal): a leitura é
+	// numa cópia só desta execução, e a pasta recebida fica como veio, pronta para rodar de novo
+	banco, err := copiaPrivada(banco)
+	if err != nil {
 		return err
 	}
+	defer os.RemoveAll(filepath.Dir(banco))
 	origem, err := sql.Open("sqlite", "file:"+banco+"?_pragma=query_only(1)")
 	if err != nil {
 		return err
@@ -103,6 +116,19 @@ func migrar(ctx context.Context, pasta, esquema, databaseURL string, saida io.Wr
 		return err
 	}
 	defer destino.Close()
+	trava, err := destino.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer trava.Close() // fechar a sessão solta a trava
+	var livre bool
+	if err := trava.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, travaServidor).Scan(&livre); err != nil {
+		return err
+	}
+	if !livre {
+		return errors.New("destino: um pad está no ar nesse banco; pare-o antes de migrar")
+	}
+	defer trava.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, travaServidor)
 	if _, err := destino.ExecContext(ctx, fmt.Sprintf("SELECT pg_advisory_xact_lock(%d);\n%s", travaEsquema, esquema)); err != nil {
 		return fmt.Errorf("criando o esquema no destino: %w", err)
 	}
@@ -122,9 +148,14 @@ func migrar(ctx context.Context, pasta, esquema, databaseURL string, saida io.Wr
 		}
 		copiadas[t.nome] = n
 	}
-	for _, d := range docs {
+	for i := range docs {
+		corpo, err := os.ReadFile(docs[i].caminho)
+		if err != nil {
+			return err
+		}
+		docs[i].hash = sha256.Sum256(corpo)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO textos (nome, corpo, atualizado) VALUES ($1, $2, $3)`,
-			d.nome, d.corpo, d.atualizado); err != nil {
+			docs[i].nome, corpo, docs[i].atualizado); err != nil {
 			return fmt.Errorf("copiando os textos: %w", err)
 		}
 	}
@@ -154,6 +185,11 @@ func migrar(ctx context.Context, pasta, esquema, databaseURL string, saida io.Wr
 	if err := conferirTextos(ctx, tx, docs); err != nil {
 		return err
 	}
+	// o resumo antes do commit: depois dele, nada pode falhar e deixar o destino cheio com um "erro" na tela
+	recentes, err := maisRecentes(ctx, tx)
+	if err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -164,9 +200,7 @@ func migrar(ctx context.Context, pasta, esquema, databaseURL string, saida io.Wr
 	fmt.Fprintf(saida, "%-14s %d documentos, %d deles em /publico\n", "textos", len(docs), rel.publicos)
 	fmt.Fprintf(saida, "fora da cópia: %d arquivos fora do padrão, %d textos sem linha em docs; %d documentos sem texto (abrem vazios)\n",
 		rel.foraDoPadrao, rel.semLinha, rel.semTexto)
-	if err := maisRecentes(ctx, destino, saida); err != nil {
-		return err
-	}
+	fmt.Fprint(saida, recentes)
 	fmt.Fprintln(saida, "cópia conferida: as mesmas linhas nas duas pontas e cada texto igual ao arquivo")
 	return nil
 }
@@ -217,6 +251,9 @@ func conferirOrigem(ctx context.Context, db consulta) error {
 				texto:    `typeof(%s) <> 'text'`,
 				binario:  `typeof(%s) NOT IN ('blob', 'text')`,
 			}[c.tipo]
+			if c.tipo == texto { // o TEXT do PostgreSQL não guarda NUL
+				ruim += ` OR instr(CAST(%[1]s AS BLOB), x'00') > 0`
+			}
 			var n int
 			q := `SELECT COUNT(*) FROM ` + t.nome + ` WHERE ` + fmt.Sprintf(ruim, c.nome)
 			if err := db.QueryRowContext(ctx, q).Scan(&n); err != nil {
@@ -270,15 +307,11 @@ func lerDocumentos(ctx context.Context, db consulta, raiz string) ([]documento, 
 		if err != nil {
 			return err
 		}
-		corpo, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
 		if isPublico(nome) {
 			rel.publicos++
 		}
 		achados[nome] = true
-		docs = append(docs, documento{nome, corpo, info.ModTime().Unix()})
+		docs = append(docs, documento{nome: nome, caminho: p, atualizado: info.ModTime().Unix()})
 		return nil
 	})
 	if err != nil {
@@ -448,8 +481,10 @@ func conferirTextos(ctx context.Context, tx *sql.Tx, docs []documento) error {
 			return err
 		}
 		d, ok := quer[nome]
-		h := sha256.Sum256(d.corpo)
-		if !ok || string(hash) != string(h[:]) || em != d.atualizado {
+		if !ok {
+			return errors.New("conferência dos textos: o destino tem um texto que não veio da origem")
+		}
+		if string(hash) != string(d.hash[:]) || em != d.atualizado {
 			return errors.New("conferência dos textos: um texto no destino difere do arquivo")
 		}
 		n++
@@ -463,8 +498,9 @@ func conferirTextos(ctx context.Context, tx *sql.Tx, docs []documento) error {
 	return nil
 }
 
-// maisRecentes mostra quando foi a última atividade copiada: se a cópia perdeu o -wal, as datas ficam antigas.
-func maisRecentes(ctx context.Context, db *sql.DB, saida io.Writer) error {
+// maisRecentes resume quando foi a última atividade copiada: se a cópia perdeu o -wal, as datas ficam antigas.
+func maisRecentes(ctx context.Context, db consulta) (string, error) {
+	var saida strings.Builder
 	for _, q := range [][2]string{
 		{"documento editado", `SELECT MAX(atualizado) FROM textos`},
 		{"mensagem", `SELECT MAX(em) FROM mcp_mensagens`},
@@ -472,15 +508,70 @@ func maisRecentes(ctx context.Context, db *sql.DB, saida io.Writer) error {
 	} {
 		var em sql.NullInt64
 		if err := db.QueryRowContext(ctx, q[1]).Scan(&em); err != nil {
-			return err
+			return "", err
 		}
 		quando := "nenhum"
 		if em.Valid {
 			quando = time.Unix(em.Int64, 0).UTC().Format("2006-01-02 15:04 UTC")
 		}
-		fmt.Fprintf(saida, "mais recente: %-18s %s\n", q[0], quando)
+		fmt.Fprintf(&saida, "mais recente: %-18s %s\n", q[0], quando)
+	}
+	return saida.String(), nil
+}
+
+// conferirWAL recusa uma cópia em modo WAL sem o pad.db-wal: sem ele o SQLite abre o banco do último
+// checkpoint e a migração perderia em silêncio o que estava só no WAL (no pad, quase tudo).
+func conferirWAL(banco string) error {
+	f, err := os.Open(banco)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	cab := make([]byte, 20)
+	if _, err := io.ReadFull(f, cab); err != nil {
+		return fmt.Errorf("lendo o cabeçalho de %s: %w", banco, err)
+	}
+	// bytes 18 e 19: versão de escrita e de leitura; 2 é WAL
+	if cab[18] != 2 && cab[19] != 2 {
+		return nil
+	}
+	if _, err := os.Stat(banco + "-wal"); err != nil {
+		return fmt.Errorf("%s está em modo WAL e a cópia não tem o %s-wal: copie os dois (e o -shm) juntos, com o pad parado; "+
+			"se o banco foi fechado limpo e não tem mesmo -wal, tire-o do modo WAL antes (PRAGMA journal_mode=DELETE)",
+			filepath.Base(banco), filepath.Base(banco))
 	}
 	return nil
+}
+
+// copiaPrivada copia o banco, com o -wal e o -shm que houver, para uma pasta nova só do dono (0700).
+func copiaPrivada(banco string) (string, error) {
+	dir, err := os.MkdirTemp("", "migrar-sqlite-")
+	if err != nil {
+		return "", err
+	}
+	for _, suf := range []string{"", "-wal", "-shm"} {
+		de, err := os.Open(banco + suf)
+		if errors.Is(err, fs.ErrNotExist) && suf != "" {
+			continue
+		}
+		if err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+		para, err := os.OpenFile(filepath.Join(dir, "pad.db"+suf), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if err == nil {
+			_, err = io.Copy(para, de)
+			if e := para.Close(); err == nil {
+				err = e
+			}
+		}
+		de.Close()
+		if err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+	}
+	return filepath.Join(dir, "pad.db"), nil
 }
 
 func lerNomes(ctx context.Context, db consulta, query string, args ...any) ([]string, error) {

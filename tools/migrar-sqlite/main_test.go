@@ -234,6 +234,10 @@ func TestMigraTudo(t *testing.T) {
 		t.Errorf("publico/a/b = %q, %v", corpo, err)
 	}
 
+	// a pasta recebida fica como veio: o -wal continua lá
+	if _, err := os.Stat(filepath.Join(origem, "pad.db-wal")); err != nil {
+		t.Errorf("a migração mexeu na cópia recebida: %v", err)
+	}
 	// de novo no mesmo destino: recusa, e nada muda
 	if err := migrar(context.Background(), origem, esquemaPad(t), destino, io.Discard); err == nil || !strings.Contains(err.Error(), "vazio") {
 		t.Fatalf("segunda migração: %v", err)
@@ -247,6 +251,7 @@ func TestMigraRecusaOrigemDiferente(t *testing.T) {
 		"coluna a mais":        `ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''`,
 		"booleano fora de 0/1": `UPDATE users SET admin = 2 WHERE name = 'ana'`,
 		"texto onde é inteiro": `UPDATE sessions SET expires = 'amanhã' WHERE token = 'SESSAO-ANA'`,
+		"NUL numa mensagem":    `UPDATE mcp_mensagens SET texto = 'a' || char(0) || 'b' WHERE id = 12`,
 		"blob onde é texto":    `UPDATE mcp_mensagens SET texto = x'00' WHERE id = 12`,
 	} {
 		t.Run(nome, func(t *testing.T) {
@@ -255,11 +260,7 @@ func TestMigraRecusaOrigemDiferente(t *testing.T) {
 			if err := migrar(context.Background(), origem, esquemaPad(t), destino, io.Discard); err == nil {
 				t.Fatal("migrou uma origem que o comando não conhece")
 			}
-			var n int
-			pg := abrir(t, "pgx", destino)
-			if err := pg.QueryRow(`SELECT (SELECT count(*) FROM users) + (SELECT count(*) FROM textos)`).Scan(&n); err == nil && n != 0 {
-				t.Errorf("ficaram %d linhas no destino", n)
-			}
+			destinoVazio(t, destino)
 		})
 	}
 }
@@ -268,4 +269,52 @@ func TestMigraSemDatabaseURL(t *testing.T) {
 	if err := migrar(context.Background(), t.TempDir(), "", "", io.Discard); err == nil {
 		t.Fatal("migrou sem DATABASE_URL")
 	}
+}
+
+// destinoVazio falha se sobrou alguma linha em qualquer tabela do pad no destino (o esquema pode ter ficado).
+func destinoVazio(t *testing.T, destino string) {
+	t.Helper()
+	pg := abrir(t, "pgx", destino)
+	for _, tb := range append(tabelas, tabela{nome: "textos"}) {
+		var n int
+		err := pg.QueryRow(`SELECT count(*) FROM ` + tb.nome).Scan(&n)
+		if err != nil && !strings.Contains(err.Error(), "does not exist") {
+			t.Fatalf("%s: %v", tb.nome, err)
+		}
+		if n != 0 {
+			t.Errorf("ficaram %d linhas em %s", n, tb.nome)
+		}
+	}
+}
+
+// Sem o -wal, o SQLite leria o banco do último checkpoint: a cópia incompleta é recusada.
+func TestMigraRecusaCopiaSemWAL(t *testing.T) {
+	origem := montarOrigem(t, "")
+	if err := os.Remove(filepath.Join(origem, "pad.db-wal")); err != nil {
+		t.Fatal(err)
+	}
+	destino := bancoTeste(t)
+	if err := migrar(context.Background(), origem, esquemaPad(t), destino, io.Discard); err == nil || !strings.Contains(err.Error(), "-wal") {
+		t.Fatalf("migrou sem o -wal: %v", err)
+	}
+	destinoVazio(t, destino)
+}
+
+// Com um pad no ar no destino (a trava do servidor presa), a migração não começa.
+func TestMigraRecusaPadNoAr(t *testing.T) {
+	origem := montarOrigem(t, "")
+	destino := bancoTeste(t)
+	pg := abrir(t, "pgx", destino)
+	conn, err := pg.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), `SELECT pg_advisory_lock($1)`, travaServidor); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrar(context.Background(), origem, esquemaPad(t), destino, io.Discard); err == nil || !strings.Contains(err.Error(), "no ar") {
+		t.Fatalf("migrou com o pad no ar: %v", err)
+	}
+	destinoVazio(t, destino)
 }

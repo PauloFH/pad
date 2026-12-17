@@ -133,7 +133,9 @@ Preparação, uma vez na vpsarm (o deploy não reaplica estes arquivos; ao mudá
 ```sh
 K="sudo k3s kubectl"
 # usuário e banco no banco/pg: Secret banco/pg-pad e o role pad (infra-k3s, "Dar um banco a um app")
-$K -n pad create secret generic pad-banco --from-literal=DATABASE_URL="postgres://pad:$($K -n banco get secret pg-pad -o jsonpath='{.data.password}' | base64 -d)@10.43.100.30:5432/pad?sslmode=require"
+# pela entrada padrão (printf é do próprio shell): a URL com a senha não aparece nos argumentos de processo
+printf 'postgres://pad:%s@10.43.100.30:5432/pad?sslmode=require' "$($K -n banco get secret pg-pad -o jsonpath='{.data.password}' | base64 -d)" |
+  $K -n pad create secret generic pad-banco --from-file=DATABASE_URL=/dev/stdin
 $K apply -f k8s/pad.yaml -f k8s/deploy-rbac.yaml
 sh k8s/kubeconfig-deploy.sh # ~/.kube/pad-deploy.yaml: a conta do deploy só troca a imagem do pad
 ```
