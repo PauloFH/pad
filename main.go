@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -27,7 +26,6 @@ import (
 	_ "time/tzdata"
 
 	"golang.org/x/crypto/bcrypt"
-	_ "modernc.org/sqlite"
 )
 
 const (
@@ -54,10 +52,10 @@ var (
 		ParseFS(tmplFS, "templates.html"))
 	// limites são os números que as páginas mostram em texto e atributos, tirados do que o servidor aplica
 	limites = struct {
-		UserMax, SenhaMin, SenhaMax, NomeCurto, DiasConvite, DiasSessao, SegundosTrava, Backups, PublicoMilItens int
-		PublicoDoc, PublicoTotal                                                                                 string
+		UserMax, SenhaMin, SenhaMax, NomeCurto, DiasConvite, DiasSessao, SegundosTrava, DiasBackup, PublicoMilItens int
+		PublicoDoc, PublicoTotal                                                                                    string
 	}{maxUser, senhaMin, senhaMax, maxCurto, int(inviteTTL / (24 * time.Hour)), int(sessionTTL / (24 * time.Hour)),
-		int(lockIdle / time.Second), backupsGuardados, maxPublicoItems / 1000, tamanho(maxPublicoDoc), tamanho(maxPublicoBytes)}
+		int(lockIdle / time.Second), diasBackup, maxPublicoItems / 1000, tamanho(maxPublicoDoc), tamanho(maxPublicoBytes)}
 	// o nome vira caminho de arquivo: sem "..", "/" inicial, "//" ou ponto
 	validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9_-]+)*$`)
 	// o usuário é o primeiro trecho do endereço (/paulo/notas): só minúsculas, para Paulo e paulo não coexistirem
@@ -66,80 +64,13 @@ var (
 	dummyHash, _ = bcrypt.GenerateFromPassword([]byte(rand.Text()), bcrypt.DefaultCost)
 )
 
-const schema = `
-CREATE TABLE IF NOT EXISTS users (
-	id INTEGER PRIMARY KEY,
-	name TEXT NOT NULL UNIQUE,
-	hash BLOB NOT NULL,
-	admin INTEGER NOT NULL DEFAULT 0);
--- used é flag e não FK: apagar quem usou o convite não pode reabri-lo
-CREATE TABLE IF NOT EXISTS invites (
-	token TEXT PRIMARY KEY,
-	created_by INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
-	expires INTEGER NOT NULL,
-	used INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS members (
-	group_id INTEGER NOT NULL REFERENCES groups ON DELETE CASCADE,
-	user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
-	PRIMARY KEY (group_id, user_id));
-CREATE TABLE IF NOT EXISTS sessions (
-	token TEXT PRIMARY KEY,
-	user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
-	expires INTEGER NOT NULL);
--- sem CASCADE no dono: apagar usuário com documentos falha em vez de sumir com eles
-CREATE TABLE IF NOT EXISTS docs (
-	name TEXT PRIMARY KEY,
-	owner_id INTEGER NOT NULL REFERENCES users,
-	updated INTEGER NOT NULL,
-	public INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS user_shares (
-	doc TEXT NOT NULL REFERENCES docs ON DELETE CASCADE,
-	user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
-	PRIMARY KEY (doc, user_id));
-CREATE TABLE IF NOT EXISTS group_shares (
-	doc TEXT NOT NULL REFERENCES docs ON DELETE CASCADE,
-	group_id INTEGER NOT NULL REFERENCES groups ON DELETE CASCADE,
-	PRIMARY KEY (doc, group_id));
-CREATE TABLE IF NOT EXISTS secrets (k TEXT PRIMARY KEY, v BLOB NOT NULL);
--- hash e não a chave: quem lê o banco não consegue se passar pela máquina
-CREATE TABLE IF NOT EXISTS mcp_maquinas (
-	id INTEGER PRIMARY KEY,
-	user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
-	nome TEXT NOT NULL,
-	hash BLOB NOT NULL UNIQUE,
-	criada INTEGER NOT NULL,
-	vista INTEGER NOT NULL DEFAULT 0,
-	UNIQUE (user_id, nome));
-CREATE TABLE IF NOT EXISTS mcp_conversas (
-	id INTEGER PRIMARY KEY,
-	user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
-	nome TEXT NOT NULL,
-	criada INTEGER NOT NULL,
-	UNIQUE (user_id, nome));
-CREATE TABLE IF NOT EXISTS mcp_mensagens (
-	id INTEGER PRIMARY KEY,
-	conversa_id INTEGER NOT NULL REFERENCES mcp_conversas ON DELETE CASCADE,
-	autor TEXT NOT NULL, rotulo TEXT NOT NULL, humano INTEGER NOT NULL,
-	em INTEGER NOT NULL, texto TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS mcp_mensagens_conversa ON mcp_mensagens (conversa_id, id);
--- a lista de documentos (toda página) filtra por dono e por quem recebeu: sem eles o SQLite varre docs
-CREATE INDEX IF NOT EXISTS docs_dono ON docs (owner_id);
-CREATE INDEX IF NOT EXISTS user_shares_usuario ON user_shares (user_id);
-CREATE INDEX IF NOT EXISTS members_usuario ON members (user_id);
--- o "lido" é por apelido do agente, não por pessoa: dois agentes da mesma pessoa leem separado
-CREATE TABLE IF NOT EXISTS mcp_lido (
-	conversa_id INTEGER NOT NULL REFERENCES mcp_conversas ON DELETE CASCADE,
-	apelido TEXT NOT NULL, ate INTEGER NOT NULL,
-	PRIMARY KEY (conversa_id, apelido));
-`
-
 type app struct {
-	db      *sql.DB
-	dataDir string // pad.db, pad.lock e docs/
-	docsDir string
-	// serializa salvar/apagar: sem isso, um autosave em curso recria o arquivo de um doc recém-apagado
+	db *sql.DB
+	// serializa salvar/apagar: sem isso, um autosave em curso recria o texto de um doc recém-apagado.
+	// Basta dentro do processo porque só um servidor usa o banco por vez (a trava do servidor, em db.go).
 	writeMu sync.Mutex
+	// geracao é o número deste servidor (novaGeracao); 0 no CLI e nos testes
+	geracao int64
 	// totais de /publico, medidos na primeira gravação; sob writeMu
 	pubMedido bool
 	pubItens  int
@@ -162,35 +93,47 @@ type user struct {
 }
 
 func main() {
-	dataDir := env("PAD_DATA", "data")
-	a, err := openApp(dataDir)
+	a, err := openApp(os.Getenv("DATABASE_URL"))
 	if err != nil {
 		log.Fatal(err)
 	}
 	if len(os.Args) > 1 {
-		if err := runCLI(a, os.Args[1:], os.Stdin); err != nil {
+		err := runCLI(a, os.Args[1:], os.Stdin)
+		a.db.Close()
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
 	}
-	// o apagar-tudo de outro contêiner vê esta trava e recusa; o defer mantém o arquivo vivo (o GC fecharia e soltaria)
-	trava, err := travaDados(dataDir, true)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	// o apagar-tudo de outro processo vê esta trava e recusa; um servidor novo espera o anterior sair
+	t, err := travar(ctx, a.db, true)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer trava.Close()
+	if a.geracao, err = novaGeracao(ctx, a.db); err != nil {
+		log.Fatal(err)
+	}
+	perdeu := make(chan error, 1)
+	vctx, pararVigia := context.WithCancel(ctx)
+	go t.vigiar(vctx, 30*time.Second, perdeu)
 	srv := &http.Server{Addr: env("PAD_ADDR", ":8080"), Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second}
 	srv.RegisterOnShutdown(a.mcp.encerrar) // senão o Shutdown espera os esperar de até 50 s
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
 	go func() {
-		log.Printf("pad ouvindo em %s, dados em %s", srv.Addr, dataDir)
+		log.Printf("pad ouvindo em %s", srv.Addr)
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal(err)
 		}
 	}()
-	<-ctx.Done()
+	var falhou error
+	select {
+	case <-ctx.Done():
+	case falhou = <-perdeu: // sem a trava, outro processo pode entrar: sai, e o Kubernetes sobe de novo
+		log.Print(falhou)
+	}
+	pararVigia()
 	// o Shutdown não espera os WebSockets (conexões sequestradas): o hub os fecha
 	// com 1001 e espera cada um gravar; o flushAll pega o que sobrar
 	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -199,8 +142,16 @@ func main() {
 		log.Print(err)
 	}
 	a.hub.closeAll(sctx)
-	a.hub.flushAll()
+	// sem a trava, outro servidor pode ter gravado texto mais novo: o que está na memória não cobre nada
+	// (a geração recusaria a gravação de qualquer jeito)
+	if falhou == nil {
+		a.hub.flushAll()
+	}
+	t.soltar() // só depois de gravar: o próximo servidor lê o que este deixou
 	log.Print("pad encerrado")
+	if falhou != nil {
+		os.Exit(1)
+	}
 }
 
 func env(k, def string) string {
@@ -210,36 +161,18 @@ func env(k, def string) string {
 	return def
 }
 
-func openApp(dataDir string) (*app, error) {
-	docsDir := filepath.Join(dataDir, "docs")
-	if err := os.MkdirAll(docsDir, 0o700); err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "pad.db")+
-		"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+// openApp conecta ao PostgreSQL de databaseURL; o servidor e o CLI usam o mesmo banco.
+func openApp(databaseURL string) (*app, error) {
+	db, err := abrirBanco(databaseURL)
 	if err != nil {
 		return nil, err
-	}
-	db.SetMaxOpenConns(1) // SQLite tem um escritor só; uma conexão evita SQLITE_BUSY
-	if _, err := db.Exec(schema); err != nil {
-		return nil, err
-	}
-	// colunas que chegaram depois da primeira versão: bancos antigos ganham elas aqui
-	for _, m := range [][2]string{
-		{`SELECT admin FROM users LIMIT 0`, `ALTER TABLE users ADD COLUMN admin INTEGER NOT NULL DEFAULT 0`},
-		{`SELECT public FROM docs LIMIT 0`, `ALTER TABLE docs ADD COLUMN public INTEGER NOT NULL DEFAULT 0`},
-	} {
-		if _, err := db.Exec(m[0]); err != nil {
-			if _, err := db.Exec(m[1]); err != nil {
-				return nil, err
-			}
-		}
 	}
 	key, err := loadVisitorKey(db)
 	if err != nil {
+		db.Close()
 		return nil, err
 	}
-	a := &app{db: db, dataDir: dataDir, docsDir: docsDir, visitorKey: key, mcp: newMcpState(),
+	a := &app{db: db, visitorKey: key, mcp: newMcpState(),
 		limWS: novoLimite(60, time.Minute), limPublico: novoLimite(120, time.Minute), limVitais: novoLimite(30, time.Minute),
 		limLoginIP: novoLimite(10, 5*time.Minute), limLoginNome: novoLimite(20, 15*time.Minute), limLoginPar: novoLimite(3, 15*time.Minute),
 		vagasBcrypt: make(chan struct{}, max(1, runtime.NumCPU()/2))}
@@ -381,7 +314,7 @@ func (a *app) currentUser(w http.ResponseWriter, r *http.Request) (u user, ok bo
 	now := time.Now()
 	var expires int64
 	err = a.db.QueryRow(`SELECT u.id, u.name, u.admin, s.expires FROM sessions s JOIN users u ON u.id = s.user_id
-		WHERE s.token = ? AND s.expires > ?`, c.Value, now.Unix()).Scan(&u.ID, &u.Name, &u.Admin, &expires)
+		WHERE s.token = $1 AND s.expires > $2`, c.Value, now.Unix()).Scan(&u.ID, &u.Name, &u.Admin, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, false, nil
 	}
@@ -390,7 +323,7 @@ func (a *app) currentUser(w http.ResponseWriter, r *http.Request) (u user, ok bo
 	}
 	// renovação deslizante, no máximo uma vez por dia para não gravar no banco a cada clique
 	if time.Unix(expires, 0).Sub(now) < sessionTTL-24*time.Hour {
-		if _, err := a.db.Exec(`UPDATE sessions SET expires = ? WHERE token = ?`, now.Add(sessionTTL).Unix(), c.Value); err != nil {
+		if _, err := a.db.Exec(`UPDATE sessions SET expires = $1 WHERE token = $2`, now.Add(sessionTTL).Unix(), c.Value); err != nil {
 			return u, false, err
 		}
 		setSessionCookie(w, r, c.Value, now.Add(sessionTTL))
@@ -439,7 +372,7 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	name, pass, next := normUser(r.FormValue("name")), r.FormValue("pass"), r.FormValue("next")
 	var id int64
 	hash := dummyHash
-	if err := a.db.QueryRow(`SELECT id, hash FROM users WHERE name = ?`, name).Scan(&id, &hash); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := a.db.QueryRow(`SELECT id, hash FROM users WHERE name = $1`, name).Scan(&id, &hash); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		serverError(w, err)
 		return
 	}
@@ -520,10 +453,10 @@ func (a *app) senhaErrada(ip, name string, t time.Time) {
 
 func (a *app) startSession(w http.ResponseWriter, r *http.Request, uid int64) error {
 	token, now := rand.Text(), time.Now()
-	if _, err := a.db.Exec(`DELETE FROM sessions WHERE expires <= ?`, now.Unix()); err != nil {
+	if _, err := a.db.Exec(`DELETE FROM sessions WHERE expires <= $1`, now.Unix()); err != nil {
 		return err
 	}
-	if _, err := a.db.Exec(`INSERT INTO sessions (token, user_id, expires) VALUES (?, ?, ?)`,
+	if _, err := a.db.Exec(`INSERT INTO sessions (token, user_id, expires) VALUES ($1, $2, $3)`,
 		token, uid, now.Add(sessionTTL).Unix()); err != nil {
 		return err
 	}
@@ -553,7 +486,7 @@ func (a *app) invite(w http.ResponseWriter, r *http.Request, u user) {
 	data := struct{ Me, Link string }{Me: u.Name}
 	if r.Method == http.MethodPost {
 		token := rand.Text()
-		if _, err := a.db.Exec(`INSERT INTO invites (token, created_by, expires) VALUES (?, ?, ?)`,
+		if _, err := a.db.Exec(`INSERT INTO invites (token, created_by, expires) VALUES ($1, $2, $3)`,
 			token, u.ID, time.Now().Add(inviteTTL).Unix()); err != nil {
 			serverError(w, err)
 			return
@@ -567,7 +500,7 @@ type joinData struct{ Name, Err string }
 
 func (a *app) join(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
-	const valid = `SELECT 1 FROM invites WHERE token = ? AND used = 0 AND expires > ?`
+	const valid = `SELECT 1 FROM invites WHERE token = $1 AND NOT used AND expires > $2`
 	err := a.db.QueryRow(valid, token, time.Now().Unix()).Scan(new(int))
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, http.StatusNotFound, "convite inválido, vencido ou já usado")
@@ -607,7 +540,7 @@ func (a *app) join(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	// marca o convite antes de criar a conta: dois envios simultâneos não criam duas contas
-	res, err := tx.Exec(`UPDATE invites SET used = 1 WHERE token = ? AND used = 0 AND expires > ?`, token, time.Now().Unix())
+	res, err := tx.Exec(`UPDATE invites SET used = true WHERE token = $1 AND NOT used AND expires > $2`, token, time.Now().Unix())
 	if err != nil {
 		serverError(w, err)
 		return
@@ -616,21 +549,18 @@ func (a *app) join(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "convite inválido, vencido ou já usado")
 		return
 	}
-	var taken bool
-	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE name = ?)`, name).Scan(&taken); err != nil {
-		serverError(w, err)
+	// ON CONFLICT e não um SELECT antes: dois convites com o mesmo nome ao mesmo tempo dão um "já existe", não um erro
+	var uid int64
+	err = tx.QueryRow(`INSERT INTO users (name, hash) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING RETURNING id`,
+		name, hash).Scan(&uid)
+	if errors.Is(err, sql.ErrNoRows) {
+		bad("esse nome já existe, escolha outro") // o Rollback do defer devolve o convite
 		return
 	}
-	if taken {
-		bad("esse nome já existe, escolha outro")
-		return
-	}
-	res, err = tx.Exec(`INSERT INTO users (name, hash) VALUES (?, ?)`, name, hash)
 	if err != nil {
 		serverError(w, err)
 		return
 	}
-	uid, _ := res.LastInsertId()
 	if err := tx.Commit(); err != nil {
 		serverError(w, err)
 		return
@@ -653,7 +583,7 @@ func checkPassword(p string) error {
 
 func (a *app) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(cookieSessao); err == nil {
-		a.db.Exec(`DELETE FROM sessions WHERE token = ?`, c.Value)
+		a.db.Exec(`DELETE FROM sessions WHERE token = $1`, c.Value)
 	}
 	apagarCookieSessao(w)
 	http.Redirect(w, r, "/_login", http.StatusSeeOther)
@@ -677,11 +607,11 @@ func (a *app) acesso(name string, u user) (acesso, error) {
 	}
 	var ac acesso
 	var ownerID int64
-	err := a.db.QueryRow(`SELECT owner_id, public, owner_id = ?2
-		OR EXISTS (SELECT 1 FROM user_shares WHERE doc = ?1 AND user_id = ?2)
+	err := a.db.QueryRow(`SELECT owner_id, public, owner_id = $2
+		OR EXISTS (SELECT 1 FROM user_shares WHERE doc = $1 AND user_id = $2)
 		OR EXISTS (SELECT 1 FROM group_shares g JOIN members m ON m.group_id = g.group_id
-			WHERE g.doc = ?1 AND m.user_id = ?2)
-		FROM docs WHERE name = ?1`, name, u.ID).Scan(&ownerID, &ac.Publico, &ac.Editar)
+			WHERE g.doc = $1 AND m.user_id = $2)
+		FROM docs WHERE name = $1`, name, u.ID).Scan(&ownerID, &ac.Publico, &ac.Editar)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		ac.Criar = u.ID != 0 && strings.HasPrefix(name, u.Name+"/")
@@ -708,64 +638,41 @@ func normalizaQuebras(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 }
 
-func (a *app) docPath(name string) string {
-	return filepath.Join(a.docsDir, filepath.FromSlash(name)+".txt")
-}
-
+// readDoc devolve o texto de name; o que nunca foi gravado é vazio.
 func (a *app) readDoc(name string) (string, error) {
-	b, err := os.ReadFile(a.docPath(name))
-	if errors.Is(err, os.ErrNotExist) {
+	var b []byte
+	err := a.db.QueryRow(`SELECT corpo FROM textos WHERE nome = $1`, name).Scan(&b)
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	return string(b), err
 }
 
-// writeDoc grava num temporário e renomeia, para nunca deixar arquivo pela metade.
-func (a *app) writeDoc(name string, body []byte) error {
-	path := a.docPath(name)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err := f.Write(body); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
-}
-
 // criarDoc (com writeMu) cria a linha do documento no espaço de uid; se já existe, nada muda.
 func (a *app) criarDoc(name string, uid int64) error {
-	_, err := a.db.Exec(`INSERT INTO docs (name, owner_id, updated) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
+	_, err := a.db.Exec(`INSERT INTO docs (name, owner_id, updated) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
 		name, uid, time.Now().Unix())
 	return err
 }
 
 // persistir (com writeMu) grava o texto de name: na área pública, mantendo os totais dela; fora dela, só se a linha
-// ainda existe, para um documento apagado enquanto alguém entrava não ganhar arquivo sem dono.
+// ainda existe, para um documento apagado enquanto alguém entrava não ganhar texto sem dono. A data e o texto
+// mudam no mesmo comando: nunca um sem o outro.
 func (a *app) persistir(name string, body []byte) error {
 	if isPublico(name) {
 		return a.gravarPublico(name, body)
 	}
-	res, err := a.db.Exec(`UPDATE docs SET updated = ? WHERE name = ?`, time.Now().Unix(), name)
-	if err != nil {
-		return err
+	var gravou, servidorOK bool
+	err := a.db.QueryRow(`WITH ok AS (SELECT `+geracaoOK(4)+` AS ok),
+		d AS (UPDATE docs SET updated = $2 WHERE name = $1 AND (SELECT ok FROM ok) RETURNING name),
+		t AS (INSERT INTO textos (nome, corpo, atualizado) SELECT name, $3, $2 FROM d
+			ON CONFLICT (nome) DO UPDATE SET corpo = excluded.corpo, atualizado = excluded.atualizado RETURNING 1)
+		SELECT EXISTS (SELECT 1 FROM t), (SELECT ok FROM ok)`,
+		name, time.Now().Unix(), body, a.geracao).Scan(&gravou, &servidorOK)
+	if err == nil && !servidorOK {
+		err = errOutroServidor
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil
-	}
-	return a.writeDoc(name, body)
+	return err
 }
 
 // checkDocName é a regra do nome de documento, para a página e para o agente.
@@ -798,9 +705,9 @@ type docRow struct {
 // userDocs lista os documentos de u e os compartilhados com ele, do mais recente ao mais antigo.
 func (a *app) userDocs(u user) ([]docRow, error) {
 	rows, err := a.db.Query(`SELECT d.name, d.updated FROM docs d
-		WHERE d.owner_id = ?1
-		OR d.name IN (SELECT doc FROM user_shares WHERE user_id = ?1)
-		OR d.name IN (SELECT g.doc FROM group_shares g JOIN members m ON m.group_id = g.group_id WHERE m.user_id = ?1)
+		WHERE d.owner_id = $1
+		OR d.name IN (SELECT doc FROM user_shares WHERE user_id = $1)
+		OR d.name IN (SELECT g.doc FROM group_shares g JOIN members m ON m.group_id = g.group_id WHERE m.user_id = $1)
 		ORDER BY d.updated DESC`, u.ID)
 	if err != nil {
 		return nil, err
@@ -1019,12 +926,12 @@ func (a *app) view(w http.ResponseWriter, r *http.Request) {
 	}
 	if ac.Dono {
 		if p.Users, err = names(a.db, `SELECT u.name FROM user_shares s JOIN users u ON u.id = s.user_id
-			WHERE s.doc = ? ORDER BY 1`, name); err != nil {
+			WHERE s.doc = $1 ORDER BY 1`, name); err != nil {
 			serverError(w, err)
 			return
 		}
 		if p.Groups, err = names(a.db, `SELECT g.name FROM group_shares s JOIN groups g ON g.id = s.group_id
-			WHERE s.doc = ? ORDER BY 1`, name); err != nil {
+			WHERE s.doc = $1 ORDER BY 1`, name); err != nil {
 			serverError(w, err)
 			return
 		}
@@ -1118,7 +1025,7 @@ func (a *app) share(w http.ResponseWriter, r *http.Request, u user) {
 		table, col, ref = "group_shares", "group_id", "groups"
 	}
 	var id int64
-	err := a.db.QueryRow(`SELECT id FROM `+ref+` WHERE name = ?`, r.FormValue("alvo")).Scan(&id)
+	err := a.db.QueryRow(`SELECT id FROM `+ref+` WHERE name = $1`, r.FormValue("alvo")).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.Redirect(w, r, "/"+name+"?erro", http.StatusSeeOther)
 		return
@@ -1127,9 +1034,9 @@ func (a *app) share(w http.ResponseWriter, r *http.Request, u user) {
 		serverError(w, err)
 		return
 	}
-	q := `INSERT OR IGNORE INTO ` + table + ` (doc, ` + col + `) VALUES (?, ?)`
+	q := `INSERT INTO ` + table + ` (doc, ` + col + `) VALUES ($1, $2) ON CONFLICT DO NOTHING`
 	if strings.HasPrefix(r.URL.Path, "/_unshare/") {
-		q = `DELETE FROM ` + table + ` WHERE doc = ? AND ` + col + ` = ?`
+		q = `DELETE FROM ` + table + ` WHERE doc = $1 AND ` + col + ` = $2`
 	}
 	if _, err := a.db.Exec(q, name, id); err != nil {
 		serverError(w, err)
@@ -1154,14 +1061,27 @@ func (a *app) del(w http.ResponseWriter, r *http.Request, u user) {
 		return
 	}
 	a.hub.kill(name, "documento apagado")
-	if _, err := a.db.Exec(`DELETE FROM docs WHERE name = ?`, name); err != nil {
+	if err := a.apagarDoc(name); err != nil {
 		serverError(w, err)
 		return
 	}
-	if err := os.Remove(a.docPath(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Print(err)
-	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// apagarDoc tira a linha e o texto juntos, numa transação.
+func (a *app) apagarDoc(name string) error {
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM docs WHERE name = $1`, name); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM textos WHERE nome = $1`, name); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // --- área /publico: sem dono, sem login, qualquer um lê e grava ---
@@ -1184,19 +1104,33 @@ func checkUserName(s string) error {
 	return nil
 }
 
-// gravarPublico (com writeMu) abre espaço, grava e mantém os totais em dia: percorrer a pasta a cada documento novo
+// gravarPublico (com writeMu) abre espaço, grava e mantém os totais em dia: contar a área a cada documento novo
 // deixaria todo mundo esperando o writeMu.
 func (a *app) gravarPublico(name string, body []byte) error {
-	a.medirPublico()
-	if err := a.roomPublico(name, int64(len(body))); err != nil {
+	if err := a.medirPublico(); err != nil {
 		return err
 	}
-	path := a.docPath(name)
-	antes, existia := tamanhoDe(path)
-	pastas := pastasFaltando(filepath.Dir(path), filepath.Join(a.docsDir, publico))
-	if err := a.writeDoc(name, body); err != nil {
-		a.pubMedido = false // as pastas podem ter ficado: a próxima gravação mede de novo
+	antes, existia, err := a.tamanhoTexto(name)
+	if err != nil {
 		return err
+	}
+	if err := a.roomPublico(name, int64(len(body)), antes, existia); err != nil {
+		return err
+	}
+	pastas := 0
+	if !existia {
+		if pastas, err = a.pastasFaltando(name); err != nil {
+			return err
+		}
+	}
+	res, err := a.db.Exec(`INSERT INTO textos (nome, corpo, atualizado) SELECT $1, $2, $3 WHERE `+geracaoOK(4)+`
+		ON CONFLICT (nome) DO UPDATE SET corpo = excluded.corpo, atualizado = excluded.atualizado`,
+		name, body, time.Now().Unix(), a.geracao)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errOutroServidor
 	}
 	if !existia {
 		a.pubItens += 1 + pastas
@@ -1206,44 +1140,88 @@ func (a *app) gravarPublico(name string, body []byte) error {
 }
 
 // medirPublico (com writeMu) conta a área na primeira vez; depois os totais andam a cada gravação e remoção.
-func (a *app) medirPublico() {
+// Itens são documentos e pastas, como eram os arquivos e diretórios no disco: a pasta existe enquanto tem documento.
+func (a *app) medirPublico() error {
 	if a.pubMedido {
-		return
+		return nil
 	}
-	a.pubItens, a.pubBytes = countEntries(filepath.Join(a.docsDir, publico))
-	// o documento /publico mora ao lado da pasta, e não dentro dela
-	if size, ok := tamanhoDe(a.docPath(publico)); ok {
-		a.pubItens++
-		a.pubBytes += size
-	}
-	a.pubMedido = true
-}
-
-func tamanhoDe(path string) (int64, bool) {
-	info, err := os.Stat(path)
+	rows, err := a.db.Query(`SELECT nome, octet_length(corpo) FROM textos WHERE nome = $1 OR nome LIKE $2`,
+		publico, likePrefixo(publico))
 	if err != nil {
-		return 0, false
+		return err
 	}
-	return info.Size(), true
+	defer rows.Close()
+	itens, bytes, pastas := 0, int64(0), map[string]bool{}
+	for rows.Next() {
+		var nome string
+		var n int64
+		if err := rows.Scan(&nome, &n); err != nil {
+			return err
+		}
+		itens++
+		bytes += n
+		for _, p := range pastasDe(nome) {
+			pastas[p] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	a.pubItens, a.pubBytes, a.pubMedido = itens+len(pastas), bytes, true
+	return nil
 }
 
-// pastasFaltando conta as pastas que o MkdirAll vai criar entre root (que não conta) e dir.
-func pastasFaltando(dir, root string) (n int) {
-	for ; strings.HasPrefix(dir, root+string(filepath.Separator)); dir = filepath.Dir(dir) {
-		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-			return n
+// pastasDe são as pastas de /publico que contêm name, de cima para baixo: "publico/a/b/c" está em "publico/a" e
+// "publico/a/b". A própria área não conta, e o documento /publico não fica em pasta nenhuma.
+func pastasDe(name string) []string {
+	var ps []string
+	for i := len(publico) + 1; i < len(name); i++ {
+		if name[i] == '/' {
+			ps = append(ps, name[:i])
+		}
+	}
+	return ps
+}
+
+// tamanhoTexto é o tamanho do texto gravado de name, e se ele existe.
+func (a *app) tamanhoTexto(name string) (int64, bool, error) {
+	var n int64
+	err := a.db.QueryRow(`SELECT octet_length(corpo) FROM textos WHERE nome = $1`, name).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return n, err == nil, err
+}
+
+// temDocEm diz se a pasta tem algum documento, em qualquer nível abaixo dela.
+func (a *app) temDocEm(pasta string) (bool, error) {
+	var tem bool
+	err := a.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM textos WHERE nome LIKE $1)`, likePrefixo(pasta)).Scan(&tem)
+	return tem, err
+}
+
+// pastasFaltando conta as pastas de name que ainda não existem, isto é, sem documento nenhum: gravar name cria todas.
+func (a *app) pastasFaltando(name string) (int, error) {
+	n, ps := 0, pastasDe(name)
+	// da mais funda para cima: se uma pasta já tem documento, as de cima também têm
+	for i := len(ps) - 1; i >= 0; i-- {
+		tem, err := a.temDocEm(ps[i])
+		if err != nil {
+			return 0, err
+		}
+		if tem {
+			break
 		}
 		n++
 	}
-	return n
+	return n, nil
 }
 
-// roomPublico (com writeMu) abre espaço antes de gravar size bytes em name: passando de um
-// teto, apaga de uma vez os editados há mais tempo, até 1% abaixo dele, para a próxima gravação
-// não percorrer a pasta de novo. Abertos na edição ao vivo e o próprio name ficam.
-func (a *app) roomPublico(name string, size int64) error {
-	path := a.docPath(name)
-	antes, existia := tamanhoDe(path)
+// roomPublico (com writeMu) abre espaço antes de gravar size bytes em name (que hoje tem antes bytes, se existia):
+// passando de um teto, apaga de uma vez os editados há mais tempo, até 1% abaixo dele, para a próxima gravação
+// não percorrer a área de novo. Abertos na edição ao vivo e o próprio name ficam; o documento /publico, que não
+// está dentro da área, também.
+func (a *app) roomPublico(name string, size, antes int64, existia bool) error {
 	estoura := func() bool {
 		return !existia && a.pubItens >= maxPublicoItems || a.pubBytes-antes+size > maxPublicoBytes
 	}
@@ -1251,28 +1229,35 @@ func (a *app) roomPublico(name string, size int64) error {
 		return nil
 	}
 	type candidato struct {
-		path string
-		em   time.Time
+		nome string
 		size int64
 	}
+	rows, err := a.db.Query(`SELECT nome, octet_length(corpo) FROM textos WHERE nome LIKE $1 AND nome <> $2
+		ORDER BY atualizado, nome`, likePrefixo(publico), name)
+	if err != nil {
+		return err
+	}
 	var cs []candidato
-	root := filepath.Join(a.docsDir, publico)
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || p == path {
-			return nil
+	for rows.Next() {
+		var c candidato
+		if err := rows.Scan(&c.nome, &c.size); err != nil {
+			rows.Close()
+			return err
 		}
-		if info, err := d.Info(); err == nil && !a.hub.connected(docOf(a.docsDir, p)) {
-			cs = append(cs, candidato{p, info.ModTime(), info.Size()})
+		if !a.hub.connected(c.nome) {
+			cs = append(cs, c)
 		}
-		return nil
-	})
-	slices.SortFunc(cs, func(x, y candidato) int { return x.em.Compare(y.em) })
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	alvoItens, alvoBytes := maxPublicoItems-maxPublicoItems/100, maxPublicoBytes-maxPublicoBytes/100
 	for _, c := range cs {
 		if !estoura() && a.pubItens < alvoItens && a.pubBytes-antes+size <= alvoBytes {
 			break
 		}
-		if err := a.removerPublico(c.path, c.size); err != nil {
+		if err := a.removerPublico(c.nome, c.size); err != nil {
 			return err
 		}
 	}
@@ -1282,42 +1267,27 @@ func (a *app) roomPublico(name string, size int64) error {
 	return nil
 }
 
-// removerPublico (com writeMu) apaga o arquivo e as pastas que ficarem vazias, e tira dos totais.
-func (a *app) removerPublico(path string, size int64) error {
-	if err := os.Remove(path); err != nil {
+// removerPublico (com writeMu) apaga o documento, tira dos totais e também as pastas que ficaram vazias.
+func (a *app) removerPublico(name string, size int64) error {
+	if _, err := a.db.Exec(`DELETE FROM textos WHERE nome = $1`, name); err != nil {
 		return err
 	}
 	a.pubItens--
 	a.pubBytes -= size
-	a.hub.forget(docOf(a.docsDir, path))
-	root := filepath.Join(a.docsDir, publico)
-	for dir := filepath.Dir(path); strings.HasPrefix(dir, root+string(filepath.Separator)); dir = filepath.Dir(dir) {
-		if os.Remove(dir) != nil {
+	a.hub.forget(name)
+	ps := pastasDe(name)
+	for i := len(ps) - 1; i >= 0; i-- {
+		tem, err := a.temDocEm(ps[i])
+		if err != nil {
+			a.pubMedido = false // os totais ficaram pela metade: a próxima gravação conta de novo
+			return err
+		}
+		if tem {
 			break // pasta ainda tem conteúdo
 		}
 		a.pubItens--
 	}
 	return nil
-}
-
-// docOf é o nome do documento guardado no arquivo path (o inverso de docPath).
-func docOf(docsDir, path string) string {
-	rel, _ := filepath.Rel(docsDir, path)
-	return filepath.ToSlash(strings.TrimSuffix(rel, ".txt"))
-}
-
-// countEntries devolve os itens abaixo de dir e os bytes dos arquivos.
-func countEntries(dir string) (n int, bytes int64) {
-	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && p != dir {
-			n++
-			if info, err := d.Info(); err == nil && !d.IsDir() {
-				bytes += info.Size()
-			}
-		}
-		return nil
-	})
-	return n, bytes
 }
 
 func (a *app) setPublic(w http.ResponseWriter, r *http.Request, u user) {
@@ -1328,7 +1298,7 @@ func (a *app) setPublic(w http.ResponseWriter, r *http.Request, u user) {
 	if !a.mustOwn(w, name, u) {
 		return
 	}
-	if _, err := a.db.Exec(`UPDATE docs SET public = ? WHERE name = ?`, r.FormValue("public") == "1", name); err != nil {
+	if _, err := a.db.Exec(`UPDATE docs SET public = $1 WHERE name = $2`, r.FormValue("public") == "1", name); err != nil {
 		serverError(w, err)
 		return
 	}
@@ -1343,13 +1313,15 @@ func (a *app) apagarPublico(w http.ResponseWriter, r *http.Request, name string,
 		return
 	}
 	a.hub.kill(name, "documento apagado")
-	path := a.docPath(name)
-	if size, existe := tamanhoDe(path); existe {
-		a.medirPublico()
-		if err := a.removerPublico(path, size); err != nil {
-			serverError(w, err)
-			return
+	size, existe, err := a.tamanhoTexto(name)
+	if err == nil && existe {
+		if err = a.medirPublico(); err == nil {
+			err = a.removerPublico(name, size)
 		}
+	}
+	if err != nil {
+		serverError(w, err)
+		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }

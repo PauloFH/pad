@@ -590,7 +590,7 @@ func (c *chamada) apresentar(raw json.RawMessage) (string, error) {
 	if !ok {
 		return "", falha("apelido inválido (use minúsculas, números, - e _)")
 	}
-	err := c.a.db.QueryRow(`SELECT 1 FROM users WHERE name = ?`, apelido).Scan(new(int))
+	err := c.a.db.QueryRow(`SELECT 1 FROM users WHERE name = $1`, apelido).Scan(new(int))
 	if err == nil {
 		return "", falha("o apelido " + apelido + " é um login do pad; escolha outro")
 	}
@@ -697,7 +697,7 @@ func (c *chamada) esperar(raw json.RawMessage) (string, error) {
 	for {
 		sinal := m.sinal()
 		// no banco a cada volta: o `pad passwd` roda em outro processo e não avisa este
-		err := c.a.db.QueryRowContext(c.ctx, `SELECT 1 FROM mcp_maquinas WHERE id = ?`, c.s.maquinaID).Scan(new(int))
+		err := c.a.db.QueryRowContext(c.ctx, `SELECT 1 FROM mcp_maquinas WHERE id = $1`, c.s.maquinaID).Scan(new(int))
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", falha("máquina revogada")
 		}

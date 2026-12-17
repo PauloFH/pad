@@ -233,7 +233,7 @@ func (a *app) avisoTerceiros(s *sessao, nome string) string {
 		return aviso
 	}
 	var compartilhado bool
-	err := a.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM user_shares WHERE doc = ?1) OR EXISTS (SELECT 1 FROM group_shares WHERE doc = ?1)`, nome).Scan(&compartilhado)
+	err := a.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM user_shares WHERE doc = $1) OR EXISTS (SELECT 1 FROM group_shares WHERE doc = $1)`, nome).Scan(&compartilhado)
 	if err != nil {
 		log.Print(err)
 		return aviso // na dúvida, avisa

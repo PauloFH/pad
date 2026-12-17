@@ -221,7 +221,7 @@ func humana(u user, texto string) mensagem {
 func (a *app) conversaDaRota(w http.ResponseWriter, r *http.Request, u user) (string, bool) {
 	nome, ok := curto(r.PathValue("nome"))
 	if ok {
-		_, err := conversaID(a.db, u.ID, nome)
+		_, err := conversaID(a.db, u.ID, nome, semTrava)
 		if err == nil {
 			return nome, true
 		}
@@ -300,7 +300,7 @@ func (a *app) chatMsgs(w http.ResponseWriter, r *http.Request, u user) {
 	}
 	// a pessoa viu: o "N novas" dela no painel zera; as anteriores (?antes=) não mudam o que é novo
 	if len(ms) > 0 && antes == 0 {
-		if err := a.lidoPor(u.ID, nome, u.Name); err != nil {
+		if err := a.lidoPor(u.ID, nome, u.Name, ms[len(ms)-1].ID); err != nil { // ms vem em ordem de id
 			log.Print(err)
 		}
 	}

@@ -39,7 +39,7 @@ func (a *app) criarMaquina(uid int64, nome string) (string, error) {
 	}
 	chave := "pad_" + rand.Text()
 	hash := sha256.Sum256([]byte(chave))
-	res, err := a.db.Exec(`INSERT INTO mcp_maquinas (user_id, nome, hash, criada) VALUES (?, ?, ?, ?)
+	res, err := a.db.Exec(`INSERT INTO mcp_maquinas (user_id, nome, hash, criada) VALUES ($1, $2, $3, $4)
 		ON CONFLICT (user_id, nome) DO NOTHING`, uid, nome, hash[:], time.Now().Unix())
 	if err != nil {
 		return "", err
@@ -54,7 +54,7 @@ func (a *app) maquinaDaChave(chave string) (m maquina, u user, ok bool, err erro
 	hash := sha256.Sum256([]byte(chave))
 	var criada, vista int64
 	err = a.db.QueryRow(`SELECT m.id, m.nome, m.criada, m.vista, u.id, u.name, u.admin
-		FROM mcp_maquinas m JOIN users u ON u.id = m.user_id WHERE m.hash = ?`, hash[:]).
+		FROM mcp_maquinas m JOIN users u ON u.id = m.user_id WHERE m.hash = $1`, hash[:]).
 		Scan(&m.ID, &m.Nome, &criada, &vista, &u.ID, &u.Name, &u.Admin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, u, false, nil
@@ -64,7 +64,7 @@ func (a *app) maquinaDaChave(chave string) (m maquina, u user, ok bool, err erro
 }
 
 func (a *app) listarMaquinas(uid int64) ([]maquina, error) {
-	rows, err := a.db.Query(`SELECT id, nome, criada, vista FROM mcp_maquinas WHERE user_id = ? ORDER BY nome`, uid)
+	rows, err := a.db.Query(`SELECT id, nome, criada, vista FROM mcp_maquinas WHERE user_id = $1 ORDER BY nome`, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func (a *app) listarMaquinas(uid int64) ([]maquina, error) {
 }
 
 func (a *app) revogarMaquina(uid, id int64) error {
-	res, err := a.db.Exec(`DELETE FROM mcp_maquinas WHERE id = ? AND user_id = ?`, id, uid)
+	res, err := a.db.Exec(`DELETE FROM mcp_maquinas WHERE id = $1 AND user_id = $2`, id, uid)
 	if err != nil {
 		return err
 	}
@@ -95,7 +95,7 @@ func (a *app) revogarMaquina(uid, id int64) error {
 
 // marcarVista grava no máximo uma vez por minuto, para não escrever a cada chamada.
 func (a *app) marcarVista(id int64, now time.Time) error {
-	_, err := a.db.Exec(`UPDATE mcp_maquinas SET vista = ? WHERE id = ? AND vista < ?`,
+	_, err := a.db.Exec(`UPDATE mcp_maquinas SET vista = $1 WHERE id = $2 AND vista < $3`,
 		now.Unix(), id, now.Add(-time.Minute).Unix())
 	return err
 }

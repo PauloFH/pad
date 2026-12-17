@@ -99,7 +99,7 @@ func TestEntradaTetoEOrdem(t *testing.T) {
 	for i := range 10 {
 		n := fmt.Sprintf("ana/d%d", i)
 		post(t, ana, srv.URL+"/"+n, "text/plain", "x")
-		if _, err := a.db.Exec(`UPDATE docs SET updated = ? WHERE name = ?`, time.Now().Add(time.Duration(i)*-time.Hour).Unix(), n); err != nil {
+		if _, err := a.db.Exec(`UPDATE docs SET updated = $1 WHERE name = $2`, time.Now().Add(time.Duration(i)*-time.Hour).Unix(), n); err != nil {
 			t.Fatal(err)
 		}
 	}

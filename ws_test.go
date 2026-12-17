@@ -13,8 +13,6 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -27,8 +25,8 @@ import (
 // terminarem (e gravarem) antes de o TempDir ser apagado.
 func wsApp(t *testing.T) (*app, *httptest.Server, func(string) *http.Client) {
 	t.Helper()
-	dir := t.TempDir()
-	a, err := openApp(dir)
+	dir := bancoTeste(t)
+	a, err := abrirApp(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,14 +256,13 @@ func TestWSConvergencia(t *testing.T) {
 	for _, tc := range clients {
 		tc.c.Close(websocket.StatusNormalClosure, "")
 	}
-	path := filepath.Join(a.docsDir, "ana", "conv.txt")
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		b, _ := os.ReadFile(path)
-		if string(b) == want {
+		b, _ := textoGravado(t, a, "ana/conv")
+		if b == want {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("arquivo %q, queria %q", b, want)
+			t.Fatalf("texto gravado %q, queria %q", b, want)
 		}
 	}
 }
@@ -442,9 +439,8 @@ func TestWSReconexao(t *testing.T) {
 	if _, err := tc.until(isType("ack")); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(a.docsDir, "ana", "rec.txt")
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if b, _ := os.ReadFile(path); string(b) == "oi" {
+		if b, _ := textoGravado(t, a, "ana/rec"); b == "oi" {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -613,12 +609,11 @@ func TestWSApagado(t *testing.T) {
 	t.Cleanup(func() { flushDelay = old })
 	a, srv, login := wsApp(t)
 	ana := login("ana")
-	path := filepath.Join(a.docsDir, "ana", "doc.txt")
 	gone := func() {
 		t.Helper()
 		time.Sleep(5 * flushDelay)
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("arquivo voltou: %v", err)
+		if _, ok := textoGravado(t, a, "ana/doc"); ok {
+			t.Fatal("texto voltou")
 		}
 		var n int
 		a.db.QueryRow(`SELECT COUNT(*) FROM docs WHERE name = 'ana/doc'`).Scan(&n)
@@ -704,8 +699,7 @@ func TestPOSTComConexao(t *testing.T) {
 		t.Fatal(err)
 	}
 	tc.c.Close(websocket.StatusNormalClosure, "")
-	path := filepath.Join(a.docsDir, "ana", "doc.txt")
-	eventually(t, "não gravou novo!", func() bool { b, _ := os.ReadFile(path); return string(b) == "novo!" })
+	eventually(t, "não gravou novo!", func() bool { b, _ := textoGravado(t, a, "ana/doc"); return b == "novo!" })
 }
 
 func TestEvictPulaAberto(t *testing.T) {
@@ -716,7 +710,7 @@ func TestEvictPulaAberto(t *testing.T) {
 	for i, n := range []string{"a", "b"} {
 		post(t, anon, srv.URL+"/publico/"+n, "text/plain", n)
 		at := time.Now().Add(time.Duration(i-10) * time.Hour) // a é o mais antigo
-		os.Chtimes(filepath.Join(a.docsDir, "publico", n+".txt"), at, at)
+		envelhecer(t, a, "publico/"+n, at)
 	}
 	// b fica na memória (prazo de keepAlive) depois que a aba sai
 	tb := dialWS(t, srv, anon, "publico/b", "b1", "")
@@ -726,8 +720,8 @@ func TestEvictPulaAberto(t *testing.T) {
 	maxPublicoItems = 2
 	post(t, anon, srv.URL+"/publico/c", "text/plain", "c")
 	for n, want := range map[string]bool{"a": true, "b": false, "c": true} {
-		if _, err := os.Stat(filepath.Join(a.docsDir, "publico", n+".txt")); (err == nil) != want {
-			t.Errorf("publico/%s existe = %v, queria %v", n, err == nil, want)
+		if _, ok := textoGravado(t, a, "publico/"+n); ok != want {
+			t.Errorf("publico/%s existe = %v, queria %v", n, ok, want)
 		}
 	}
 	if ta.init.Text != "a" {
@@ -898,8 +892,8 @@ func TestFlushSemRegistro(t *testing.T) {
 	if err := a.hub.flush(d); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(a.docPath("ana/x")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("gravou documento sem registro: %v", err)
+	if _, ok := textoGravado(t, a, "ana/x"); ok {
+		t.Fatal("gravou documento sem registro")
 	}
 }
 
@@ -933,8 +927,8 @@ func TestHubDesligamento(t *testing.T) {
 	if code := websocket.CloseStatus(<-closed); code != websocket.StatusGoingAway {
 		t.Fatalf("fechou com %v", code)
 	}
-	if b, _ := os.ReadFile(filepath.Join(a.docsDir, "publico", "fim.txt")); string(b) != "fim" {
-		t.Fatalf("arquivo %q", b)
+	if b, _ := textoGravado(t, a, "publico/fim"); b != "fim" {
+		t.Fatalf("texto gravado %q", b)
 	}
 	// quem termina o handshake depois disso também cai com 1001
 	c, _, err := websocket.Dial(context.Background(), wsURL(srv, "publico/fim", "c=y"), nil)

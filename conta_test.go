@@ -3,14 +3,11 @@ package main
 import (
 	"archive/zip"
 	"bytes"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +18,8 @@ import (
 // com mensagem e leitura.
 func contaComTudo(t *testing.T) (*app, string, *httptest.Server, *http.Client) {
 	t.Helper()
-	dir := t.TempDir()
-	a, err := openApp(dir)
+	dir := bancoTeste(t)
+	a, err := abrirApp(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,9 +46,9 @@ func contaComTudo(t *testing.T) (*app, string, *httptest.Server, *http.Client) {
 	form := "application/x-www-form-urlencoded"
 	post(t, ana, srv.URL+"/_share/ana/a", form, "tipo=user&alvo=bia")
 	post(t, bia, srv.URL+"/_share/bia/x", form, "tipo=user&alvo=ana")
-	if _, err := a.db.Exec(`INSERT INTO mcp_maquinas (user_id, nome, hash, criada) SELECT id, 'notebook', x'01', 0 FROM users WHERE name = 'ana';
+	if _, err := a.db.Exec(`INSERT INTO mcp_maquinas (user_id, nome, hash, criada) SELECT id, 'notebook', '\x01'::bytea, 0 FROM users WHERE name = 'ana';
 		INSERT INTO mcp_conversas (user_id, nome, criada) SELECT id, 'busca', 0 FROM users WHERE name = 'ana';
-		INSERT INTO mcp_mensagens (conversa_id, autor, rotulo, humano, em, texto) SELECT id, 'pai', 'pai', 0, 0, 'parser pronto' FROM mcp_conversas;
+		INSERT INTO mcp_mensagens (conversa_id, autor, rotulo, humano, em, texto) SELECT id, 'pai', 'pai', false, 0, 'parser pronto' FROM mcp_conversas;
 		INSERT INTO mcp_lido (conversa_id, apelido, ate) SELECT id, 'pai', 1 FROM mcp_conversas;
 		INSERT INTO invites (token, created_by, expires) SELECT 'CONVITE', id, 0 FROM users WHERE name = 'ana';`); err != nil {
 		t.Fatal(err)
@@ -63,8 +60,8 @@ func contaComTudo(t *testing.T) (*app, string, *httptest.Server, *http.Client) {
 // mcp_maquinas 1, mcp_conversas 1, mcp_mensagens 1, mcp_lido 1.
 const tudoDeAna = 13
 
-// sobrouDeAna conta o que ainda aponta para ana no banco (bia não tem grupo, convite nem nada de MCP) e no disco.
-func sobrouDeAna(t *testing.T, a *app, dir string) (linhas int, arquivos []string) {
+// sobrouDeAna conta o que ainda aponta para ana no banco (bia não tem grupo, convite nem nada de MCP) e os textos dela.
+func sobrouDeAna(t *testing.T, a *app, _ string) (linhas int, textos []string) {
 	t.Helper()
 	if err := a.db.QueryRow(`SELECT (SELECT count(*) FROM users WHERE name = 'ana') + (SELECT count(*) FROM docs WHERE name LIKE 'ana/%')
 		+ (SELECT count(*) FROM user_shares) + (SELECT count(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.name = 'ana')
@@ -73,10 +70,9 @@ func sobrouDeAna(t *testing.T, a *app, dir string) (linhas int, arquivos []strin
 		+ (SELECT count(*) FROM mcp_mensagens) + (SELECT count(*) FROM mcp_lido)`).Scan(&linhas); err != nil {
 		t.Fatal(err)
 	}
-	if es, err := os.ReadDir(filepath.Join(dir, "docs", "ana")); err == nil {
-		for _, e := range es {
-			arquivos = append(arquivos, e.Name())
-		}
+	textos, err := names(a.db, `SELECT nome FROM textos WHERE nome LIKE 'ana/%'`)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return
 }
@@ -103,7 +99,7 @@ func TestApagarContaPeloSite(t *testing.T) {
 	if code, _ := ler(t)(ana.PostForm(srv.URL+"/_conta/apagar", url.Values{"pass": {"errada-123"}})); code != 401 {
 		t.Errorf("senha errada: %d, queria 401", code)
 	}
-	if n, arqs := sobrouDeAna(t, a, dir); n != tudoDeAna || len(arqs) != 3 { // p.txt, a.txt e a pasta p
+	if n, arqs := sobrouDeAna(t, a, dir); n != tudoDeAna || len(arqs) != 3 { // ana/p, ana/a e ana/p/b
 		t.Fatalf("senha errada apagou algo: %d linhas, %v", n, arqs)
 	}
 	if code, page := ler(t)(ana.PostForm(srv.URL+"/_conta/apagar", url.Values{"pass": {"senha-forte"}})); code != 200 || !strings.Contains(page, "foram apagados") {
@@ -117,8 +113,8 @@ func TestApagarContaPeloSite(t *testing.T) {
 	if grupos != 1 {
 		t.Error("o grupo time é de todos e não devia sair")
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, "docs", "bia", "x.txt")); err != nil || string(b) != "texto de bia" {
-		t.Errorf("o documento de bia sumiu ou mudou: %q, %v", b, err)
+	if b, ok := textoGravado(t, a, "bia/x"); !ok || b != "texto de bia" {
+		t.Errorf("o documento de bia sumiu ou mudou: %q, %v", b, ok)
 	}
 	// o cookie foi limpo e a sessão não existe mais: a raiz volta a ser a apresentação
 	if _, page := ler(t)(ana.Get(srv.URL + "/")); !strings.Contains(page, `class="landing"`) {
@@ -142,7 +138,7 @@ func TestApagarContaLimiteDeSenha(t *testing.T) {
 	}
 }
 
-// com a aba aberta e uma edição ainda na memória, a conta sai e o arquivo não volta com o flush
+// com a aba aberta e uma edição ainda na memória, a conta sai e o texto não volta com o flush
 func TestApagarContaComAbaAberta(t *testing.T) {
 	old := flushDelay
 	flushDelay = 20 * time.Millisecond
@@ -164,22 +160,22 @@ func TestApagarContaComAbaAberta(t *testing.T) {
 		t.Fatalf("a aba fechou com %+v", ce)
 	}
 	time.Sleep(5 * flushDelay)
-	if _, err := os.Stat(filepath.Join(a.docsDir, "ana")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("a pasta de ana voltou: %v", err)
+	if _, ok := textoGravado(t, a, "ana/doc"); ok {
+		t.Fatal("o texto de ana voltou")
 	}
 }
 
 func TestApagarTudoCLI(t *testing.T) {
 	a, dir, _, _ := contaComTudo(t)
-	// o servidor segura o pad.lock: com ele preso, a exclusão por fora recusa
-	trava, err := travaDados(dir, false)
+	// o servidor segura a trava do banco: com ela presa, a exclusão por fora recusa
+	trava, err := travar(t.Context(), a.db, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := apagarTudoCLI(a, "ana", strings.NewReader("ana\n")); err == nil || !strings.Contains(err.Error(), "no ar") {
 		t.Errorf("com o pad no ar: %v", err)
 	}
-	trava.Close()
+	trava.soltar()
 	if err := apagarTudoCLI(a, "ana", strings.NewReader("bia\n")); err == nil {
 		t.Error("confirmação com outro nome passou")
 	}
@@ -196,21 +192,32 @@ func TestApagarTudoCLI(t *testing.T) {
 		t.Errorf("sobrou de ana: %d linhas, %v", n, arqs)
 	}
 	// a trava do CLI foi solta: o servidor consegue subir depois
-	if trava, err := travaDados(dir, false); err != nil {
+	if trava, err := travar(t.Context(), a.db, false); err != nil {
 		t.Errorf("a trava ficou presa depois do CLI: %v", err)
 	} else {
-		trava.Close()
+		trava.soltar()
 	}
 }
 
-// uma conta com nome fora da regra (de antes do validUserName) não leva a área pública no RemoveAll
+// uma conta com nome fora da regra (de antes do validUserName) não leva a área pública junto
 func TestApagarTudoNomeForaDaRegra(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	a, err := abrirApp(t, bancoTeste(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.apagarTudo(1, "publico"); err == nil {
+	// a conta existe de verdade, com texto na área pública: a regra do nome é o que a protege
+	var uid int64
+	if err := a.db.QueryRow(`INSERT INTO users (name, hash) VALUES ('publico', 'x') RETURNING id`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.gravarPublico("publico/mural", []byte("de todos")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.apagarTudo(uid, "publico"); err == nil {
 		t.Error("apagou a conta publico")
+	}
+	if s, ok := textoGravado(t, a, "publico/mural"); !ok || s != "de todos" {
+		t.Errorf("a área pública mudou: %q %v", s, ok)
 	}
 }
 
