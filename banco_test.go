@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -198,5 +200,98 @@ func TestTravaDoServidor(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("o segundo servidor não entrou depois que o primeiro saiu")
+	}
+}
+
+// Um servidor novo sobe a geração: o antigo, que ainda tem documentos na memória, não grava mais texto.
+func TestGeracaoRecusaServidorAntigo(t *testing.T) {
+	banco := bancoTeste(t)
+	velho, novo := novoApp(t, banco), novoApp(t, banco)
+	var err error
+	if velho.geracao, err = novaGeracao(t.Context(), velho.db); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCLI(velho, []string{"useradd", "ana"}, strings.NewReader("senha-forte\n")); err != nil {
+		t.Fatal(err)
+	}
+	var uid int64
+	velho.db.QueryRow(`SELECT id FROM users WHERE name = 'ana'`).Scan(&uid)
+	if err := velho.criarDoc("ana/x", uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := velho.persistir("ana/x", []byte("do velho")); err != nil {
+		t.Fatal(err)
+	}
+	if novo.geracao, err = novaGeracao(t.Context(), novo.db); err != nil || novo.geracao <= velho.geracao {
+		t.Fatalf("geração nova %d (velha %d): %v", novo.geracao, velho.geracao, err)
+	}
+	if err := novo.persistir("ana/x", []byte("do novo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := velho.persistir("ana/x", []byte("velho de novo")); !errors.Is(err, errOutroServidor) {
+		t.Errorf("persistir do velho: %v, quer errOutroServidor", err)
+	}
+	if err := velho.gravarPublico("publico/x", []byte("velho")); !errors.Is(err, errOutroServidor) {
+		t.Errorf("gravarPublico do velho: %v, quer errOutroServidor", err)
+	}
+	if s, _ := textoGravado(t, novo, "ana/x"); s != "do novo" {
+		t.Errorf("ana/x = %q, quer o texto do servidor novo", s)
+	}
+	if _, ok := textoGravado(t, novo, "publico/x"); ok {
+		t.Error("o servidor velho gravou em /publico")
+	}
+}
+
+// O TEXT do PostgreSQL não guarda NUL: a mensagem é recusada com um erro legível, não com erro interno.
+func TestMensagemComNul(t *testing.T) {
+	a := novoApp(t, bancoTeste(t))
+	if err := runCLI(a, []string{"useradd", "ana"}, strings.NewReader("senha-forte\n")); err != nil {
+		t.Fatal(err)
+	}
+	var uid int64
+	a.db.QueryRow(`SELECT id FROM users WHERE name = 'ana'`).Scan(&uid)
+	if err := a.criarConversa(uid, "c", msg("pai", "pai", "a\x00b")); !errors.Is(err, errMsgNul) {
+		t.Errorf("criarConversa: %v, quer errMsgNul", err)
+	}
+}
+
+// Duas leituras juntas do mesmo apelido não recebem as mesmas mensagens.
+func TestLeiturasJuntasNaoRepetem(t *testing.T) {
+	a := novoApp(t, bancoTeste(t))
+	if err := runCLI(a, []string{"useradd", "ana"}, strings.NewReader("senha-forte\n")); err != nil {
+		t.Fatal(err)
+	}
+	var uid int64
+	a.db.QueryRow(`SELECT id FROM users WHERE name = 'ana'`).Scan(&uid)
+	if err := a.criarConversa(uid, "c", msg("pai", "pai", "m0")); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < 20; i++ {
+		if _, err := a.enviarMensagem(uid, "c", msg("pai", "pai", "m"+string(rune('a'+i)))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for rodada := range 5 {
+		apelido := "filho" + string(rune('0'+rodada))
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		total := 0
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ms, err := a.lerConversa(context.Background(), uid, "c", apelido, false)
+				if err != nil {
+					t.Error(err)
+				}
+				mu.Lock()
+				total += len(ms)
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+		if total != 20 {
+			t.Errorf("%s: %d mensagens entre as quatro leituras, quer 20 (cada uma uma vez)", apelido, total)
+		}
 	}
 }

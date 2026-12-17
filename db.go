@@ -77,6 +77,25 @@ func pingar(ctx context.Context, db *sql.DB) error {
 // recusa enquanto um servidor estiver no ar.
 type trava struct{ conn *sql.Conn }
 
+// novaGeracao marca no banco que este processo é o servidor da vez e devolve o número dele. Cada gravação de
+// texto confere esse número (geracaoOK): se a conexão da trava cair e outro servidor entrar, ele sobe o número,
+// e as gravações deste, que ainda tem documentos na memória, passam a ser recusadas em vez de cobrir texto novo.
+func novaGeracao(ctx context.Context, db *sql.DB) (int64, error) {
+	var g int64
+	err := db.QueryRowContext(ctx, `INSERT INTO servidor (id, geracao) VALUES (1, 1)
+		ON CONFLICT (id) DO UPDATE SET geracao = servidor.geracao + 1 RETURNING geracao`).Scan(&g)
+	return g, err
+}
+
+// geracaoOK é a condição SQL das gravações de texto, com a geração do processo no parâmetro $n. Geração 0 é o
+// processo que não é servidor (CLI e testes): ele não confere.
+func geracaoOK(n int) string {
+	return fmt.Sprintf("($%[1]d = 0 OR EXISTS (SELECT 1 FROM servidor WHERE id = 1 AND geracao = $%[1]d))", n)
+}
+
+// errOutroServidor é a gravação recusada porque outro servidor assumiu o banco.
+var errOutroServidor = errors.New("outro servidor do pad assumiu o banco: gravação recusada")
+
 // errNoAr é a trava ocupada: outro servidor do pad está usando o banco.
 var errNoAr = errors.New("outro pad segura o banco")
 
@@ -87,6 +106,13 @@ func travar(ctx context.Context, db *sql.DB, espera bool) (*trava, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Antes da trava, para uma falha aqui não deixar a trava presa numa conexão de volta ao pool. Se o pod
+	// morrer sem fechar a conexão (nó caído), o Postgres só derruba a sessão, e solta a trava, quando ela fica
+	// parada além deste prazo: o vigiar a pinga bem antes disso enquanto o processo vive.
+	if _, err := conn.ExecContext(ctx, `SET idle_session_timeout = '90s'`); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	avisou := false
 	for {
 		var ok bool
@@ -95,15 +121,10 @@ func travar(ctx context.Context, db *sql.DB, espera bool) (*trava, error) {
 			return nil, err
 		}
 		if ok {
-			// Se o pod morrer sem fechar a conexão (nó caído), o Postgres só derruba a sessão, e solta a trava,
-			// quando ela fica parada além deste prazo: o vigiar a pinga bem antes disso enquanto o processo vive.
-			if _, err := conn.ExecContext(ctx, `SET idle_session_timeout = '90s'`); err != nil {
-				conn.Close()
-				return nil, err
-			}
-			return &trava{conn}, nil
+			return &trava{conn: conn}, nil
 		}
 		if !espera {
+			conn.ExecContext(context.Background(), `RESET idle_session_timeout`)
 			conn.Close()
 			return nil, errNoAr
 		}
@@ -131,7 +152,11 @@ func (t *trava) vigiar(ctx context.Context, cada time.Duration, perdeu chan<- er
 			return
 		case <-tk.C:
 		}
-		if err := t.conn.PingContext(ctx); err != nil && ctx.Err() == nil {
+		// com prazo: uma conexão isolada em silêncio não pode segurar o ping para sempre
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := t.conn.PingContext(pctx)
+		cancel()
+		if err != nil && ctx.Err() == nil {
 			perdeu <- fmt.Errorf("a conexão da trava do banco caiu: %w", err)
 			return
 		}
