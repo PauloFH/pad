@@ -1,6 +1,6 @@
 #!/bin/sh
 # Roda uma vez na vpsarm, como o usuário do deploy (com sudo):
-# gera ~/.kube/pad-deploy.yaml com o token da conta pad-deploy (k8s/deploy-rbac.yaml).
+# gera ~/.kube/pad-deploy.yaml com o token da conta pad-deploy (infra-k3s/apps/pad/deploy-rbac.yaml).
 set -eu
 K="sudo k3s kubectl"
 destino=${1:-$HOME/.kube/pad-deploy.yaml}
@@ -13,7 +13,7 @@ for _ in $(seq 15); do
 	sleep 2
 done
 [ -n "$servidor" ] && [ -n "$ca" ] && [ -n "$token" ] || {
-	echo "o Secret pad-deploy-token ainda não tem token e CA: aplique k8s/deploy-rbac.yaml e tente de novo" >&2
+	echo "o Secret pad-deploy-token ainda não tem token e CA: confira o infra-k3s/apps/pad/deploy-rbac.yaml no cluster e tente de novo" >&2
 	exit 1
 }
 umask 077

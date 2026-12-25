@@ -1,192 +1,26 @@
-# O pad no cluster k3s. Aplicar uma vez (e a cada mudança aqui) com:
-#   sudo k3s kubectl apply -f k8s/pad.yaml
-# O deploy.sh só troca a imagem: ele não reaplica este arquivo.
+# A carga do pad no cluster k3s: o Deployment e o Service. O Flux aplica esta pasta (k8s/, pelo
+# kustomization.yaml) com a conta pad/flux, que só mexe em deployments, services, configmaps, pvcs,
+# jobs e cronjobs do namespace pad.
 #
-# A conta do deploy pode alterar o Deployment (k8s/deploy-rbac.yaml). Para que uma chave roubada
-# não vire acesso à VPS, o namespace recusa pods privilegiados, com pasta do host ou como root
-# (Pod Security "restricted"), e a política pad-imagem-propria só aceita imagens do próprio pad.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: pad
-  labels:
-    pod-security.kubernetes.io/enforce: restricted
-    pod-security.kubernetes.io/enforce-version: latest
-    pod-security.kubernetes.io/warn: restricted
-    pod-security.kubernetes.io/audit: restricted
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicy
-metadata:
-  name: pad-imagem-propria
-spec:
-  failurePolicy: Fail
-  matchConstraints:
-    namespaceSelector:
-      matchLabels: {kubernetes.io/metadata.name: pad}
-    resourceRules:
-      - apiGroups: [apps]
-        apiVersions: [v1]
-        operations: [CREATE, UPDATE]
-        resources: [deployments, replicasets]
-      - apiGroups: [""]
-        apiVersions: [v1]
-        operations: [CREATE, UPDATE]
-        resources: [pods]
-  # A exceção: o pod temporário do desafio HTTP do Let's Encrypt, que o cert-manager cria aqui para
-  # renovar o certificado do pad (pad-tls). Só a conta do cert-manager, e só Pods.
-  matchConditions:
-    - name: fora-o-desafio-do-cert-manager
-      expression: "!(object.kind == 'Pod' && request.userInfo.username == 'system:serviceaccount:cert-manager:cert-manager')"
-  variables:
-    - name: spec
-      expression: "object.kind == 'Pod' ? object.spec : object.spec.template.spec"
-  validations:
-    - expression: >-
-        variables.spec.containers.all(c, c.image.startsWith('ghcr.io/paulofh/pad:')) &&
-        (!has(variables.spec.initContainers) || variables.spec.initContainers.all(c, c.image.startsWith('ghcr.io/paulofh/pad:')))
-      message: "no namespace pad só roda imagem ghcr.io/paulofh/pad"
-    # O Pod Security só barra o pod: sem estas regras, um Deployment alterado seria aceito e
-    # derrubaria o pad (o Recreate tira o pod atual e o novo é recusado). Aqui a mudança nem entra.
-    # O pad guarda tudo no banco/pg: nenhum pod do namespace monta volume.
-    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.size() == 0"
-      message: "no namespace pad nenhum pod monta volume"
-    - expression: >-
-        !(has(variables.spec.hostNetwork) && variables.spec.hostNetwork) &&
-        !(has(variables.spec.hostPID) && variables.spec.hostPID) &&
-        !(has(variables.spec.hostIPC) && variables.spec.hostIPC)
-      message: "no namespace pad nenhum pod usa a rede ou os processos da VPS"
-    - expression: >-
-        variables.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)
-      message: "no namespace pad nenhum contêiner é privilegiado"
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: pad-imagem-propria
-spec:
-  policyName: pad-imagem-propria
-  validationActions: [Deny]
----
-# A conta do deploy (pad-deploy) só troca a imagem. Todo o resto do Deployment, do template, do pod e de
-# cada contêiner (comando, env, sondas, lifecycle, terminationMessage*, réplicas, estratégia, tempo de
-# encerramento...) e os metadados do próprio Deployment (rótulos, anotações, finalizers) têm de ficar
-# iguais. O subrecurso /scale fica fora desta regra: escalar depende só do RBAC da conta.
-# Gerado por gerar-vap.py (infra-k3s). Uma política nova leva alguns segundos para valer.
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicy
-metadata:
-  name: pad-deploy-so-imagem
-spec:
-  failurePolicy: Fail
-  matchConstraints:
-    namespaceSelector:
-      matchLabels: {kubernetes.io/metadata.name: pad}
-    resourceRules:
-      - apiGroups: [apps]
-        apiVersions: [v1]
-        operations: [UPDATE]
-        resources: [deployments]
-  matchConditions:
-    - name: conta-do-deploy
-      expression: "request.userInfo.username == 'system:serviceaccount:pad:pad-deploy'"
-  variables:
-    - {name: novo, expression: "object.spec.template.spec"}
-    - {name: velho, expression: "oldObject.spec.template.spec"}
-  validations:
-    - expression: >-
-        variables.novo.containers.size() == variables.velho.containers.size() &&
-        variables.novo.containers.all(c, variables.velho.containers.exists(o, o.name == c.name &&
-          (has(o.command) ? has(c.command) && o.command == c.command : !has(c.command)) &&
-          (has(o.args) ? has(c.args) && o.args == c.args : !has(c.args)) &&
-          (has(o.workingDir) ? has(c.workingDir) && o.workingDir == c.workingDir : !has(c.workingDir)) &&
-          (has(o.ports) ? has(c.ports) && o.ports == c.ports : !has(c.ports)) &&
-          (has(o.envFrom) ? has(c.envFrom) && o.envFrom == c.envFrom : !has(c.envFrom)) &&
-          (has(o.env) ? has(c.env) && o.env == c.env : !has(c.env)) &&
-          (has(o.resources) ? has(c.resources) && o.resources == c.resources : !has(c.resources)) &&
-          (has(o.resizePolicy) ? has(c.resizePolicy) && o.resizePolicy == c.resizePolicy : !has(c.resizePolicy)) &&
-          (has(o.restartPolicy) ? has(c.restartPolicy) && o.restartPolicy == c.restartPolicy : !has(c.restartPolicy)) &&
-          (has(o.volumeMounts) ? has(c.volumeMounts) && o.volumeMounts == c.volumeMounts : !has(c.volumeMounts)) &&
-          (has(o.volumeDevices) ? has(c.volumeDevices) && o.volumeDevices == c.volumeDevices : !has(c.volumeDevices)) &&
-          (has(o.livenessProbe) ? has(c.livenessProbe) && o.livenessProbe == c.livenessProbe : !has(c.livenessProbe)) &&
-          (has(o.readinessProbe) ? has(c.readinessProbe) && o.readinessProbe == c.readinessProbe : !has(c.readinessProbe)) &&
-          (has(o.startupProbe) ? has(c.startupProbe) && o.startupProbe == c.startupProbe : !has(c.startupProbe)) &&
-          (has(o.lifecycle) ? has(c.lifecycle) && o.lifecycle == c.lifecycle : !has(c.lifecycle)) &&
-          (has(o.terminationMessagePath) ? has(c.terminationMessagePath) && o.terminationMessagePath == c.terminationMessagePath : !has(c.terminationMessagePath)) &&
-          (has(o.terminationMessagePolicy) ? has(c.terminationMessagePolicy) && o.terminationMessagePolicy == c.terminationMessagePolicy : !has(c.terminationMessagePolicy)) &&
-          (has(o.imagePullPolicy) ? has(c.imagePullPolicy) && o.imagePullPolicy == c.imagePullPolicy : !has(c.imagePullPolicy)) &&
-          (has(o.securityContext) ? has(c.securityContext) && o.securityContext == c.securityContext : !has(c.securityContext)) &&
-          (has(o.stdin) ? has(c.stdin) && o.stdin == c.stdin : !has(c.stdin)) &&
-          (has(o.stdinOnce) ? has(c.stdinOnce) && o.stdinOnce == c.stdinOnce : !has(c.stdinOnce)) &&
-          (has(o.tty) ? has(c.tty) && o.tty == c.tty : !has(c.tty)) &&
-          (has(o.restartPolicyRules) ? has(c.restartPolicyRules) && o.restartPolicyRules == c.restartPolicyRules : !has(c.restartPolicyRules))))
-      message: "a conta do deploy só troca a imagem do pad"
-    - expression: >-
-        (has(variables.velho.volumes) ? has(variables.novo.volumes) && variables.velho.volumes == variables.novo.volumes : !has(variables.novo.volumes)) &&
-        (has(variables.velho.initContainers) ? has(variables.novo.initContainers) && variables.velho.initContainers == variables.novo.initContainers : !has(variables.novo.initContainers)) &&
-        (has(variables.velho.ephemeralContainers) ? has(variables.novo.ephemeralContainers) && variables.velho.ephemeralContainers == variables.novo.ephemeralContainers : !has(variables.novo.ephemeralContainers)) &&
-        (has(variables.velho.restartPolicy) ? has(variables.novo.restartPolicy) && variables.velho.restartPolicy == variables.novo.restartPolicy : !has(variables.novo.restartPolicy)) &&
-        (has(variables.velho.terminationGracePeriodSeconds) ? has(variables.novo.terminationGracePeriodSeconds) && variables.velho.terminationGracePeriodSeconds == variables.novo.terminationGracePeriodSeconds : !has(variables.novo.terminationGracePeriodSeconds)) &&
-        (has(variables.velho.activeDeadlineSeconds) ? has(variables.novo.activeDeadlineSeconds) && variables.velho.activeDeadlineSeconds == variables.novo.activeDeadlineSeconds : !has(variables.novo.activeDeadlineSeconds)) &&
-        (has(variables.velho.dnsPolicy) ? has(variables.novo.dnsPolicy) && variables.velho.dnsPolicy == variables.novo.dnsPolicy : !has(variables.novo.dnsPolicy)) &&
-        (has(variables.velho.nodeSelector) ? has(variables.novo.nodeSelector) && variables.velho.nodeSelector == variables.novo.nodeSelector : !has(variables.novo.nodeSelector)) &&
-        (has(variables.velho.serviceAccountName) ? has(variables.novo.serviceAccountName) && variables.velho.serviceAccountName == variables.novo.serviceAccountName : !has(variables.novo.serviceAccountName)) &&
-        (has(variables.velho.serviceAccount) ? has(variables.novo.serviceAccount) && variables.velho.serviceAccount == variables.novo.serviceAccount : !has(variables.novo.serviceAccount)) &&
-        (has(variables.velho.automountServiceAccountToken) ? has(variables.novo.automountServiceAccountToken) && variables.velho.automountServiceAccountToken == variables.novo.automountServiceAccountToken : !has(variables.novo.automountServiceAccountToken)) &&
-        (has(variables.velho.nodeName) ? has(variables.novo.nodeName) && variables.velho.nodeName == variables.novo.nodeName : !has(variables.novo.nodeName)) &&
-        (has(variables.velho.hostNetwork) ? has(variables.novo.hostNetwork) && variables.velho.hostNetwork == variables.novo.hostNetwork : !has(variables.novo.hostNetwork)) &&
-        (has(variables.velho.hostPID) ? has(variables.novo.hostPID) && variables.velho.hostPID == variables.novo.hostPID : !has(variables.novo.hostPID)) &&
-        (has(variables.velho.hostIPC) ? has(variables.novo.hostIPC) && variables.velho.hostIPC == variables.novo.hostIPC : !has(variables.novo.hostIPC)) &&
-        (has(variables.velho.shareProcessNamespace) ? has(variables.novo.shareProcessNamespace) && variables.velho.shareProcessNamespace == variables.novo.shareProcessNamespace : !has(variables.novo.shareProcessNamespace)) &&
-        (has(variables.velho.securityContext) ? has(variables.novo.securityContext) && variables.velho.securityContext == variables.novo.securityContext : !has(variables.novo.securityContext)) &&
-        (has(variables.velho.imagePullSecrets) ? has(variables.novo.imagePullSecrets) && variables.velho.imagePullSecrets == variables.novo.imagePullSecrets : !has(variables.novo.imagePullSecrets)) &&
-        (has(variables.velho.hostname) ? has(variables.novo.hostname) && variables.velho.hostname == variables.novo.hostname : !has(variables.novo.hostname)) &&
-        (has(variables.velho.subdomain) ? has(variables.novo.subdomain) && variables.velho.subdomain == variables.novo.subdomain : !has(variables.novo.subdomain)) &&
-        (has(variables.velho.affinity) ? has(variables.novo.affinity) && variables.velho.affinity == variables.novo.affinity : !has(variables.novo.affinity)) &&
-        (has(variables.velho.schedulerName) ? has(variables.novo.schedulerName) && variables.velho.schedulerName == variables.novo.schedulerName : !has(variables.novo.schedulerName)) &&
-        (has(variables.velho.tolerations) ? has(variables.novo.tolerations) && variables.velho.tolerations == variables.novo.tolerations : !has(variables.novo.tolerations)) &&
-        (has(variables.velho.hostAliases) ? has(variables.novo.hostAliases) && variables.velho.hostAliases == variables.novo.hostAliases : !has(variables.novo.hostAliases)) &&
-        (has(variables.velho.priorityClassName) ? has(variables.novo.priorityClassName) && variables.velho.priorityClassName == variables.novo.priorityClassName : !has(variables.novo.priorityClassName)) &&
-        (has(variables.velho.priority) ? has(variables.novo.priority) && variables.velho.priority == variables.novo.priority : !has(variables.novo.priority)) &&
-        (has(variables.velho.dnsConfig) ? has(variables.novo.dnsConfig) && variables.velho.dnsConfig == variables.novo.dnsConfig : !has(variables.novo.dnsConfig)) &&
-        (has(variables.velho.readinessGates) ? has(variables.novo.readinessGates) && variables.velho.readinessGates == variables.novo.readinessGates : !has(variables.novo.readinessGates)) &&
-        (has(variables.velho.runtimeClassName) ? has(variables.novo.runtimeClassName) && variables.velho.runtimeClassName == variables.novo.runtimeClassName : !has(variables.novo.runtimeClassName)) &&
-        (has(variables.velho.enableServiceLinks) ? has(variables.novo.enableServiceLinks) && variables.velho.enableServiceLinks == variables.novo.enableServiceLinks : !has(variables.novo.enableServiceLinks)) &&
-        (has(variables.velho.preemptionPolicy) ? has(variables.novo.preemptionPolicy) && variables.velho.preemptionPolicy == variables.novo.preemptionPolicy : !has(variables.novo.preemptionPolicy)) &&
-        (has(variables.velho.overhead) ? has(variables.novo.overhead) && variables.velho.overhead == variables.novo.overhead : !has(variables.novo.overhead)) &&
-        (has(variables.velho.topologySpreadConstraints) ? has(variables.novo.topologySpreadConstraints) && variables.velho.topologySpreadConstraints == variables.novo.topologySpreadConstraints : !has(variables.novo.topologySpreadConstraints)) &&
-        (has(variables.velho.setHostnameAsFQDN) ? has(variables.novo.setHostnameAsFQDN) && variables.velho.setHostnameAsFQDN == variables.novo.setHostnameAsFQDN : !has(variables.novo.setHostnameAsFQDN)) &&
-        (has(variables.velho.os) ? has(variables.novo.os) && variables.velho.os == variables.novo.os : !has(variables.novo.os)) &&
-        (has(variables.velho.hostUsers) ? has(variables.novo.hostUsers) && variables.velho.hostUsers == variables.novo.hostUsers : !has(variables.novo.hostUsers)) &&
-        (has(variables.velho.schedulingGates) ? has(variables.novo.schedulingGates) && variables.velho.schedulingGates == variables.novo.schedulingGates : !has(variables.novo.schedulingGates)) &&
-        (has(variables.velho.resourceClaims) ? has(variables.novo.resourceClaims) && variables.velho.resourceClaims == variables.novo.resourceClaims : !has(variables.novo.resourceClaims)) &&
-        (has(variables.velho.resources) ? has(variables.novo.resources) && variables.velho.resources == variables.novo.resources : !has(variables.novo.resources))
-      message: "a conta do deploy não muda o pod, só a imagem"
-    - expression: >-
-        (has(oldObject.spec.replicas) ? has(object.spec.replicas) && oldObject.spec.replicas == object.spec.replicas : !has(object.spec.replicas)) &&
-        (has(oldObject.spec.selector) ? has(object.spec.selector) && oldObject.spec.selector == object.spec.selector : !has(object.spec.selector)) &&
-        (has(oldObject.spec.strategy) ? has(object.spec.strategy) && oldObject.spec.strategy == object.spec.strategy : !has(object.spec.strategy)) &&
-        (has(oldObject.spec.minReadySeconds) ? has(object.spec.minReadySeconds) && oldObject.spec.minReadySeconds == object.spec.minReadySeconds : !has(object.spec.minReadySeconds)) &&
-        (has(oldObject.spec.revisionHistoryLimit) ? has(object.spec.revisionHistoryLimit) && oldObject.spec.revisionHistoryLimit == object.spec.revisionHistoryLimit : !has(object.spec.revisionHistoryLimit)) &&
-        (has(oldObject.spec.paused) ? has(object.spec.paused) && oldObject.spec.paused == object.spec.paused : !has(object.spec.paused)) &&
-        (has(oldObject.spec.progressDeadlineSeconds) ? has(object.spec.progressDeadlineSeconds) && oldObject.spec.progressDeadlineSeconds == object.spec.progressDeadlineSeconds : !has(object.spec.progressDeadlineSeconds)) &&
-        object.spec.template.metadata == oldObject.spec.template.metadata
-      message: "a conta do deploy não muda réplicas, estratégia nem o resto do Deployment"
-    - expression: >-
-        (has(oldObject.metadata.labels) ? has(object.metadata.labels) && oldObject.metadata.labels == object.metadata.labels : !has(object.metadata.labels)) &&
-        (has(oldObject.metadata.annotations) ? has(object.metadata.annotations) && oldObject.metadata.annotations == object.metadata.annotations : !has(object.metadata.annotations)) &&
-        (has(oldObject.metadata.finalizers) ? has(object.metadata.finalizers) && oldObject.metadata.finalizers == object.metadata.finalizers : !has(object.metadata.finalizers)) &&
-        (has(oldObject.metadata.ownerReferences) ? has(object.metadata.ownerReferences) && oldObject.metadata.ownerReferences == object.metadata.ownerReferences : !has(object.metadata.ownerReferences))
-      message: "a conta do deploy não muda rótulos, anotações nem finalizers do Deployment"
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: pad-deploy-so-imagem
-spec:
-  policyName: pad-deploy-so-imagem
-  validationActions: [Deny]
----
+# Como uma mudança vai ao ar:
+#   1. push na main; o CI testa e publica ghcr.io/paulofh/pad:<commit> para amd64 e arm64;
+#   2. o job deploy espera a aprovação no ambiente production do GitHub;
+#   3. aprovado, o CI grava o commit e o digest da imagem no k8s/kustomization.yaml, faz o commit
+#      "deploy: pad <sha7>" na main e avança o branch producao (só a pasta k8s/) com esse commit;
+#   4. o Flux (GitRepository e Kustomization pad/pad) segue o producao e aplica em até 1 min; o CI
+#      espera o pod novo rodar o digest e responder (deploy-ssh.sh esperar).
+# Um merge na main não muda o cluster: mudar este arquivo só vai ao ar com um deploy aprovado.
+# Rollback: git revert do commit "deploy: pad ..." na main e outro deploy aprovado, que põe no ar a
+# imagem que o kustomization.yaml volta a fixar (README, Deploy).
+# Não aplique este arquivo à mão: o Flux é o dono dele e desfaz a mudança feita só no cluster.
+#
+# O resto do namespace fica no infra-k3s/apps/pad/, aplicado pelo Flux como cluster-admin:
+#   pad-infra.yaml   Namespace (Pod Security "restricted"), as políticas pad-imagem-propria e
+#                    pad-deploy-so-imagem e a NetworkPolicy pad-so-pelo-proxy;
+#   deploy-rbac.yaml a conta pad-deploy, que o deploy-ssh.sh usa para o "esperar";
+#   gitops.yaml      a conta pad/flux, o GitRepository e a Kustomization.
+# A pad-imagem-propria só aceita imagens que comecem com "ghcr.io/paulofh/pad:": por isso o
+# kustomization.yaml grava tag e digest juntos (ghcr.io/paulofh/pad:<commit>@sha256:...).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -224,7 +58,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: pad
-          image: ghcr.io/paulofh/pad:main # o deploy.sh fixa o commit
+          image: ghcr.io/paulofh/pad # commit e digest vêm do kustomization.yaml
           env:
             - {name: TZ, value: America/Sao_Paulo}
             # abaixo do limite de memória: o coletor do Go não conhece o teto do contêiner
@@ -262,29 +96,3 @@ spec:
   selector: {app: pad}
   ports:
     - {name: http, port: 80, targetPort: http}
----
-# O pad confia no X-Real-Ip que recebe (limites de login por IP): só o caminho do proxy fala com ele.
-# Entra pelo Traefik do cluster (namespace entrada, na conta2-arm) e pelas sondas do kubelet. O kubelet
-# sonda o pod pelo gateway da rede de pods do próprio nó (10.42.<n>.1, o .1 do podCIDR de cada nó):
-# um por nó, porque o pad pode estar em qualquer um. Nó novo no cluster: acrescente o .1 dele aqui.
-# Pods de outros namespaces ficam de fora.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: pad-so-pelo-proxy
-  namespace: pad
-spec:
-  podSelector: {matchLabels: {app: pad}}
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: entrada}}
-          podSelector: {matchLabels: {app.kubernetes.io/name: traefik}}
-        - ipBlock: {cidr: 10.42.0.1/32}  # vpsarm
-        - ipBlock: {cidr: 10.42.1.1/32}  # code-reviewer
-        - ipBlock: {cidr: 10.42.2.1/32}  # git
-        - ipBlock: {cidr: 10.42.6.1/32}  # conta2-arm
-        - ipBlock: {cidr: 10.42.8.1/32}  # conta2-micro-1
-        - ipBlock: {cidr: 10.42.10.1/32} # conta2-micro-2
-      ports:
-        - {port: 8080, protocol: TCP}

@@ -116,19 +116,35 @@ sudo k3s kubectl -n pad exec deploy/pad -- /pad <comando>  # na vpsarm
 
 ## Deploy
 
-Push na `main` roda o CI e, com ele verde, o job `deploy` fica esperando aprovação no Environment `production` (**Actions** > a execução > **Review deployments**). O ruleset `proteger-main` impede force-push e apagar a `main`.
+O cluster aplica o que está no git, pelo Flux (`infra-k3s/apps/pad/gitops.yaml`): o GitRepository `pad/pad` segue o branch `producao` deste repositório, que só tem a pasta `k8s/`, e a Kustomization `pad/pad` aplica o `k8s/kustomization.yaml` com a conta `pad/flux` (só Deployment, Service, ConfigMap, PVC, Job e CronJob do namespace `pad`; sem Secrets, RBAC nem rede).
 
-A chave SSH do CI fica no Environment e é restrita no `authorized_keys` da VPS (`restrict,command=".../pad-deploy-ssh.sh"`): ela só pede `deploy <commit>` ou `conferir` e não executa mais nada. O código vem sempre da `main` no GitHub, e o deploy recusa um commit que não seja a ponta dela: se a `main` andou, aprove a execução mais nova.
+1. Push na `main` roda o CI: testes e a imagem `ghcr.io/paulofh/pad:<commit>` para amd64 e arm64.
+2. Com ele verde, o job `deploy` espera aprovação no Environment `production` (**Actions** > a execução > **Review deployments**).
+3. Aprovado, o job confere que a `main` ainda é aquele commit (se andou, falha com "a main andou: aprove o deploy mais novo"), grava o commit e o digest do índice multi-arquitetura no `k8s/kustomization.yaml` e faz o commit `deploy: pad <sha7>` na `main`, como `github-actions[bot]`. O push é sem `--force`: se a `main` andou no meio, ele é recusado e nada vai ao ar.
+4. O job avança o `producao` com a pasta `k8s/` desse commit, sempre em fast-forward (na primeira vez o push cria o branch).
+5. O Flux aplica em até 1 min, e o job espera pela chave SSH (`esperar <digest>`) até 5 min o pod do pad rodar esse digest, o rollout terminar e `https://pad.pauloholanda.com.br/_login` responder 200.
+
+O push com o `GITHUB_TOKEN` não dispara outro workflow, então o commit `deploy: pad ...` não roda o CI de novo. Depois de um deploy, a `main` tem esse commit a mais: faça `git pull` antes do próximo push.
+
+Um merge na `main` não muda o cluster: mudar qualquer coisa em `k8s/` só vai ao ar com um deploy aprovado. Um commit que só muda o `k8s/kustomization.yaml` (um rollback, ou uma imagem fixada à mão) põe no ar o que o arquivo fixa, sem regravar o digest. Se o job falhar depois de gravar o commit na `main` (no `producao` ou no `esperar`), re-execute o job: ele segue do commit `deploy: pad <sha7>` que já gravou.
+
+**Rollback:** `git revert <commit deploy: pad ...>` na `main` (ou de mais de um, até a versão boa), push e aprove o deploy. O revert volta o `k8s/kustomization.yaml` para a imagem anterior, e o job põe no ar a imagem que o arquivo fixa. Para desfazer uma mudança de código, reverta o commit do código: o deploy seguinte publica a imagem nova sem ele.
+
+O `ruleset` `proteger-main` impede force-push e apagar a `main`.
+
+A chave SSH do CI fica no Environment e é restrita no `authorized_keys` da VPS (`restrict,command=".../pad-deploy-ssh.sh"`): ela só pede `esperar <digest>` e `conferir`, que só leem o cluster com a conta `pad-deploy`, e não executa mais nada. A ação `deploy <commit>` do deploy antigo (`kubectl set image`) ainda está no script, só para a transição, e recusa a `main` sem `deploy.sh`.
 
 O `~/pad-deploy-ssh.sh` da VPS é uma cópia do `deploy-ssh.sh` e não é atualizado pelo deploy, de propósito: ao mudar o arquivo aqui, copie-o de novo à mão. Para criar ou trocar a chave, use o `instalar-chave-deploy.sh`, que não remove a anterior.
 
 ### No cluster k3s
 
-O pad roda no k3s (`k8s/pad.yaml`). O job `imagem` do CI publica `ghcr.io/paulofh/pad:<commit>` para amd64 e arm64, e o `deploy.sh` confere que as duas existem antes de trocar a imagem. Sem disco próprio, o pod sobe em qualquer nó: prefere os `tamanho=grande` (vpsarm e conta2-arm) e tolera os micro. Uma réplica só, porque a edição ao vivo fica na memória; o `Recreate` tira o pod atual antes de subir o novo, e o novo ainda espera a trava do banco que o anterior segura.
+O pad roda no k3s (`k8s/pad.yaml`: o Deployment e o Service). O Namespace (Pod Security `restricted`), as políticas `pad-imagem-propria` e `pad-deploy-so-imagem`, a NetworkPolicy `pad-so-pelo-proxy` e a conta `pad-deploy` ficam no `infra-k3s/apps/pad/`, aplicados pelo Flux como cluster-admin. A `pad-imagem-propria` só aceita imagens que começam com `ghcr.io/paulofh/pad:`, por isso o `k8s/kustomization.yaml` grava tag e digest juntos (`ghcr.io/paulofh/pad:<commit>@sha256:...`).
+
+Sem disco próprio, o pod sobe em qualquer nó: prefere os `tamanho=grande` (vpsarm e conta2-arm) e tolera os micro. Uma réplica só, porque a edição ao vivo fica na memória; o `Recreate` tira o pod atual antes de subir o novo, e o novo ainda espera a trava do banco que o anterior segura.
 
 O banco é o `pad` no banco/pg do cluster (CloudNativePG, `10.43.100.30:5432`), com o usuário `pad`; a `DATABASE_URL` fica no Secret `pad-banco`. O HTTPS fica no Traefik da entrada única do cluster (`infra-k3s/entrada`), que manda ao Service do pad.
 
-Preparação, uma vez na vpsarm (o deploy não reaplica estes arquivos; ao mudá-los aqui, aplique de novo). A senha é gerada na VPS e vai do Secret do banco ao do pad sem aparecer na tela:
+Preparação, uma vez na vpsarm. O Flux não cria Secrets, então o `pad-banco` é feito à mão. A senha é gerada na VPS e vai do Secret do banco ao do pad sem aparecer na tela:
 
 ```sh
 K="sudo k3s kubectl"
@@ -136,8 +152,7 @@ K="sudo k3s kubectl"
 # pela entrada padrão (printf é do próprio shell): a URL com a senha não aparece nos argumentos de processo
 printf 'postgres://pad:%s@10.43.100.30:5432/pad?sslmode=require' "$($K -n banco get secret pg-pad -o jsonpath='{.data.password}' | base64 -d)" |
   $K -n pad create secret generic pad-banco --from-file=DATABASE_URL=/dev/stdin
-$K apply -f k8s/pad.yaml -f k8s/deploy-rbac.yaml
-sh k8s/kubeconfig-deploy.sh # ~/.kube/pad-deploy.yaml: a conta do deploy só troca a imagem do pad
+sh k8s/kubeconfig-deploy.sh # ~/.kube/pad-deploy.yaml: a conta do deploy, que o esperar usa
 ```
 
 A senha do `pg-pad` é hexadecimal (`openssl rand -hex 24`): base64 traria `/`, `+` e `=`, que quebram a URL. O TLS até o banco não confere o certificado; entre os nós o tráfego já vai pelo Tailscale.

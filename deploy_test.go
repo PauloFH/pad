@@ -6,145 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 )
-
-// deploy.sh com docker e kubectl falsos: o que importa é a ordem e nunca deixar o serviço sem versão no ar.
-func TestDeployScript(t *testing.T) {
-	const docker = `#!/bin/sh
-echo "docker $*" >>"$LOG"
-case "$*" in
-"manifest inspect"*)
-	[ -z "${FALHA_IMAGEM:-}" ] || exit 1
-	echo '{"manifests": [{"platform": {"architecture": "amd64", "os": "linux"}},'
-	[ -n "${SEM_ARM:-}" ] || echo '{"platform": {"architecture": "arm64", "os": "linux"}},'
-	echo '{"platform": {"architecture": "unknown", "os": "unknown"}}]}'
-	;;
-*) exit 1 ;; # o deploy não roda nem copia mais nada pelo docker
-esac
-`
-	// guarda a imagem em uso num arquivo, para as falhas valerem só com a versão nova
-	const kubectl = `#!/bin/sh
-echo "kubectl $*" >>"$LOG"
-case "$*" in
-*"get deploy pad"*) cat "$ESTADO" ;;
-*"set image"*)
-	for a; do u=$a; done
-	case "$u" in *:novo) [ -z "${FALHA_SET:-}" ] || exit 1 ;; esac
-	echo "${u#pad=}" >"$ESTADO"
-	;;
-*"rollout status"*)
-	grep -q :novo "$ESTADO" || exit 0
-	[ -z "${SINAL:-}" ] || { kill -TERM "$PPID"; exit 1; }
-	[ -z "${FALHA_UP:-}" ] || exit 1
-	;;
-*) exit 1 ;; # escalar, apagar ou aplicar não são do deploy
-esac
-`
-	rodar := func(t *testing.T, env ...string) (log string, err error) {
-		t.Helper()
-		dir := t.TempDir()
-		for nome, corpo := range map[string]string{"docker": docker, "kubectl": kubectl} {
-			if err := os.WriteFile(filepath.Join(dir, nome), []byte(corpo), 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}
-		estado := filepath.Join(dir, "estado")
-		if err := os.WriteFile(estado, []byte("ghcr.io/paulofh/pad:antigo"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		trava := filepath.Join(dir, "deploy.lock")
-		for _, e := range env {
-			if e == "TRAVADO=1" { // outro deploy segura a trava até o fim do teste
-				f, err := os.Create(trava)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { f.Close() })
-				if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-		logPath := filepath.Join(dir, "log")
-		cmd := exec.Command("sh", "deploy.sh")
-		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "LOG="+logPath, "ESTADO="+estado,
-			"PAD_TRAVA="+trava, "PAD_SHA=novo", "PAD_KUBECONFIG="+filepath.Join(dir, "kubeconfig"))
-		cmd.Env = append(cmd.Env, env...)
-		err = cmd.Run()
-		b, _ := os.ReadFile(logPath)
-		return string(b), err
-	}
-	ordem := func(t *testing.T, log string, passos ...string) {
-		t.Helper()
-		resto := log
-		for _, p := range passos {
-			i := strings.Index(resto, p)
-			if i < 0 {
-				t.Fatalf("faltou %q depois do passo anterior em:\n%s", p, log)
-			}
-			resto = resto[i+len(p):]
-		}
-	}
-	const (
-		nova   = "set image deploy/pad pad=ghcr.io/paulofh/pad:novo"
-		atual  = "set image deploy/pad pad=ghcr.io/paulofh/pad:antigo"
-		pronto = "rollout status deploy/pad"
-	)
-
-	t.Run("caminho normal", func(t *testing.T) {
-		log, err := rodar(t)
-		if err != nil {
-			t.Fatal(err, log)
-		}
-		ordem(t, log, "manifest inspect ghcr.io/paulofh/pad:novo", "get deploy pad", nova, pronto)
-		if strings.Contains(log, atual) {
-			t.Fatalf("acionou a recuperação sem precisar:\n%s", log)
-		}
-	})
-
-	t.Run("outro deploy em curso: não toca em nada", func(t *testing.T) {
-		log, err := rodar(t, "TRAVADO=1")
-		if err == nil {
-			t.Fatal("o deploy devia recusar")
-		}
-		if log != "" {
-			t.Fatalf("chamou docker ou kubectl:\n%s", log)
-		}
-	})
-
-	// antes da troca: o serviço nem é tocado
-	for nome, env := range map[string]string{
-		"imagem não publicada": "FALHA_IMAGEM=1",
-		"imagem sem arm64":     "SEM_ARM=1",
-	} {
-		t.Run(nome+": nem toca no serviço", func(t *testing.T) {
-			log, err := rodar(t, env)
-			if err == nil {
-				t.Fatal("o deploy devia falhar")
-			}
-			if strings.Contains(log, "set image") {
-				t.Fatalf("mexeu no serviço:\n%s", log)
-			}
-		})
-	}
-
-	// depois da troca, a nova pode já ter derrubado a atual (Recreate): a atual tem de voltar
-	for nome, env := range map[string]string{
-		"troca falha":             "FALHA_SET=1",
-		"nova não fica pronta":    "FALHA_UP=1",
-		"sinal durante o rollout": "SINAL=1",
-	} {
-		t.Run(nome+": a versão atual volta", func(t *testing.T) {
-			log, err := rodar(t, env)
-			if err == nil {
-				t.Fatal("o deploy devia falhar")
-			}
-			ordem(t, log, nova, atual, pronto)
-		})
-	}
-}
 
 // o comando forçado da chave de deploy: só as ações conhecidas, com o código vindo do repositório.
 func TestDeploySSH(t *testing.T) {
@@ -155,6 +18,7 @@ echo "git $*" >>"$LOG"
 case "$*" in
 *fetch*) [ -z "${FALHA_FETCH:-}" ] || exit 1 ;;
 *rev-parse*) echo aaaabbbbccccdddd ;;
+*cat-file*) [ -z "${SEM_DEPLOY_SH:-}" ] ;;
 *archive*) tar cf - -C "$FONTE" . ;;
 esac
 `,
@@ -162,8 +26,27 @@ esac
 n=$(cat "$HOME/curl-n" 2>/dev/null || echo 0)
 echo $((n + 1)) >"$HOME/curl-n"
 [ "$n" -gt 0 ] || [ -z "${CURL_ERRO_1:-}" ] || exit 7
+[ -z "${CURL_FORA:-}" ] || { echo 503; exit 0; }
 echo 200
 `,
+		// o cluster visto pela conta pad-deploy: imagem do Deployment, rollout e os pods (nome=imageID).
+		// PODS_ANTES é o que os pods mostram nas primeiras TROCA_EM leituras (o Flux ainda não aplicou).
+		"kubectl": `#!/bin/sh
+echo "kubectl $*" >>"$LOG"
+case "$*" in
+*"get deploy pad"*) echo "${IMAGEM_DEPLOY:-ghcr.io/paulofh/pad:abc}" ;;
+*"rollout status"*) [ -z "${ROLLOUT_PENDENTE:-}" ] ;;
+*"get pods"*"jsonpath"*)
+	n=$(cat "$HOME/pods-n" 2>/dev/null || echo 0)
+	echo $((n + 1)) >"$HOME/pods-n"
+	if [ "$n" -lt "${TROCA_EM:-0}" ]; then printf '%s\n' $PODS_ANTES; else printf '%s\n' $PODS; fi
+	;;
+*"get pods"*) echo "pad-1 Running" ;;
+*) exit 1 ;; # trocar imagem, aplicar, escalar ou apagar não são do deploy-ssh.sh
+esac
+`,
+		// o laço do esperar não precisa esperar de verdade no teste
+		"sleep": "#!/bin/sh\nexit 0\n",
 	}
 	rodar := func(t *testing.T, comando string, env ...string) (saida, log string, err error) {
 		t.Helper()
@@ -188,7 +71,12 @@ echo 200
 		l, _ := os.ReadFile(logPath)
 		return string(b), string(l), err
 	}
-	for _, c := range []string{"", "id", "deploy", "deploy; id", "conferir && id", "conferir x", "sh -c deploy"} {
+	digest := "sha256:" + strings.Repeat("ab", 32)
+	velho := "sha256:" + strings.Repeat("cd", 32)
+	for _, c := range []string{"", "id", "deploy", "deploy; id", "conferir && id", "conferir x", "sh -c deploy",
+		"esperar", "esperar ", "esperar sha256:", "esperar " + digest[:70], "esperar " + digest + "0",
+		"esperar " + digest + "; id", "esperar " + digest + "\nid", "esperar $(id)", "esperar " + strings.ToUpper(digest),
+		"esperar sha512:" + strings.Repeat("ab", 32), "esperar  " + digest} {
 		saida, log, err := rodar(t, c)
 		if err == nil || log != "" || !strings.Contains(saida, "não permitido") {
 			t.Errorf("comando %q: err %v, saída %q, log %q", c, err, saida, log)
@@ -213,12 +101,73 @@ echo 200
 	if saida, _, err := rodar(t, "deploy "+ponta, "FALHA_FETCH=1"); err == nil || strings.Contains(saida, "rodou-deploy") {
 		t.Errorf("deploy rodou com o fetch falhando: %v, %q", err, saida)
 	}
+	// depois do merge do GitOps a main não tem deploy.sh: o deploy antigo para antes de extrair
+	// (o tar não apagaria um deploy.sh velho em ~/pad)
+	if saida, log, err := rodar(t, "deploy "+ponta, "SEM_DEPLOY_SH=1"); err == nil || strings.Contains(saida, "rodou-deploy") || strings.Contains(log, "archive") || !strings.Contains(saida, "Flux") {
+		t.Errorf("deploy antigo rodou com a main sem deploy.sh: %v, %q, %q", err, saida, log)
+	}
 	if saida, _, err := rodar(t, "conferir"); err != nil {
 		t.Fatalf("conferir: %v, %q", err, saida)
 	}
 	if saida, _, err := rodar(t, "conferir", "CURL_ERRO_1=1"); err != nil {
 		t.Fatalf("conferir desistiu no primeiro erro do curl: %v, %q", err, saida)
 	}
+
+	// esperar: o deploy pelo Flux. O CI só sabe que a versão entrou quando o pod roda o digest aprovado.
+	noAr := "PODS=pad-1=ghcr.io/paulofh/pad@" + digest
+	somenteLeitura := func(t *testing.T, log string) {
+		t.Helper()
+		for _, l := range strings.Split(strings.TrimSpace(log), "\n") {
+			if strings.HasPrefix(l, "kubectl ") && !strings.Contains(l, " get ") && !strings.Contains(l, " rollout status ") {
+				t.Errorf("o esperar só lê o cluster, mas rodou: %s", l)
+			}
+		}
+	}
+	t.Run("esperar: já no ar, pela tag ou fixado por digest", func(t *testing.T) {
+		for _, imagem := range []string{"ghcr.io/paulofh/pad:abc", "ghcr.io/paulofh/pad:abc@" + digest} {
+			saida, log, err := rodar(t, "esperar "+digest, noAr, "IMAGEM_DEPLOY="+imagem)
+			if err != nil || !strings.Contains(saida, "no ar: "+digest) {
+				t.Fatalf("%s: %v, %q", imagem, err, saida)
+			}
+			if !strings.Contains(log, "rollout status deploy/pad") {
+				t.Errorf("não esperou o rollout:\n%s", log)
+			}
+			somenteLeitura(t, log)
+		}
+	})
+	t.Run("esperar: o Flux aplica depois de algumas voltas", func(t *testing.T) {
+		saida, log, err := rodar(t, "esperar "+digest, noAr, "TROCA_EM=3", "PODS_ANTES=pad-1=ghcr.io/paulofh/pad@"+velho)
+		if err != nil || !strings.Contains(saida, "no ar: ") {
+			t.Fatalf("%v, %q", err, saida)
+		}
+		if n := strings.Count(log, "jsonpath={range"); n != 4 {
+			t.Errorf("leu os pods %d vezes, esperava 4:\n%s", n, log)
+		}
+		somenteLeitura(t, log)
+	})
+	// PAD_ESPERA=0: uma volta só, para o teste não esperar os 5 minutos
+	for nome, env := range map[string][]string{
+		"o Deployment fixa outro digest":  {noAr, "IMAGEM_DEPLOY=ghcr.io/paulofh/pad:abc@" + velho},
+		"o rollout não terminou":          {noAr, "ROLLOUT_PENDENTE=1"},
+		"o pod ainda roda a versão velha": {"PODS=pad-1=ghcr.io/paulofh/pad@" + velho},
+		"o pod ainda não baixou a imagem": {"PODS=pad-1="},
+		"um dos pods é da versão velha":   {"PODS=pad-1=ghcr.io/paulofh/pad@" + digest + " pad-2=ghcr.io/paulofh/pad@" + velho},
+		"nenhum pod":                      {"PODS="},
+	} {
+		t.Run("esperar: "+nome, func(t *testing.T) {
+			saida, log, err := rodar(t, "esperar "+digest, append(env, "PAD_ESPERA=0")...)
+			if err == nil || !strings.Contains(saida, "não entrou") || strings.Contains(saida, "no ar") {
+				t.Fatalf("devia desistir sem conferir: %v, %q", err, saida)
+			}
+			somenteLeitura(t, log)
+		})
+	}
+	t.Run("esperar: entrou mas não responde", func(t *testing.T) {
+		saida, _, err := rodar(t, "esperar "+digest, noAr, "CURL_FORA=1")
+		if err == nil || !strings.Contains(saida, "status 503") {
+			t.Fatalf("devia falhar: %v, %q", err, saida)
+		}
+	})
 }
 
 // o instalador de ponta a ponta: ssh e gh falsos, ssh-keygen e authorized_keys de verdade.
