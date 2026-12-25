@@ -9,4 +9,5 @@ resources:
 # o digest fixa o que roda, e a tag mantém o prefixo que a política pad-imagem-propria exige.
 images:
   - name: ghcr.io/paulofh/pad
-    newTag: 1cde5c058b02504078f465114dcfcb76859b08d1
+    newTag: 5d67947d956b8b4137fb6867994e0b5d773397b6
+    digest: sha256:36b725758fe813dff71ba82e4dde2bd07aff2e8e34609d66ca327fbac59e9d23
