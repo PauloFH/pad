@@ -19,9 +19,8 @@ trap 'rm -rf "$TMP"' EXIT
 umask 077
 
 echo "== 1/5 conferindo a VPS (nada é alterado aqui)"
-ssh "$ALVO" 'for c in git curl flock ssh-keygen tail; do command -v "$c" >/dev/null || { echo "falta $c na VPS" >&2; exit 1; }; done
-	[ -f "$HOME/.ssh/authorized_keys" ] || { echo "sem authorized_keys na VPS" >&2; exit 1; }
-	git ls-remote -q https://github.com/PauloFH/pad.git HEAD >/dev/null || { echo "a VPS não alcança o GitHub" >&2; exit 1; }'
+ssh "$ALVO" 'for c in curl ssh-keygen tail; do command -v "$c" >/dev/null || { echo "falta $c na VPS" >&2; exit 1; }; done
+	[ -f "$HOME/.ssh/authorized_keys" ] || { echo "sem authorized_keys na VPS" >&2; exit 1; }'
 USUARIO=$(ssh "$ALVO" 'id -un')
 ssh "$ALVO" 'cat /etc/ssh/ssh_host_*_key.pub' >"$TMP/hostkeys"
 awk -v h="$HOST" '{print h, $1, $2}' "$TMP/hostkeys" >"$TMP/known_hosts"

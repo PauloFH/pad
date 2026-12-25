@@ -2,18 +2,13 @@
 # Comando forçado da chave de deploy na VPS (restrict,command="..." no authorized_keys).
 # Instalado em ~/pad-deploy-ssh.sh, fora de ~/pad: um push não troca este arquivo.
 # A chave só escolhe entre as ações abaixo e não manda código nem manifest para a VPS: quem a
-# roubar só consegue esperar uma versão e conferir se o pad responde (e repetir o deploy antigo).
+# roubar só consegue esperar uma versão e conferir se o pad responde.
 #
 #   esperar <digest>  o deploy pelo Flux: espera o pod do pad rodar essa imagem, o rollout terminar
 #                     e o endereço público responder. Só lê (get/list/watch da conta pad-deploy).
 #   conferir          o endereço público responde 200.
-#   deploy <commit>   o deploy antigo (deploy.sh da main e kubectl set image). Fica só para a
-#                     transição: a main sem deploy.sh (depois do merge do GitOps) é recusada antes de
-#                     extrair qualquer arquivo, e um deploy.sh velho em ~/pad nunca roda.
 set -eu
 
-REPO=$HOME/pad-repo
-ORIGEM=https://github.com/PauloFH/pad.git
 ESPERA=${PAD_ESPERA:-300} # segundos que o esperar aguarda a versão entrar
 
 k() { kubectl --kubeconfig "$HOME/.kube/pad-deploy.yaml" -n pad "$@"; }
@@ -76,36 +71,6 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
 	;;
 conferir)
 	responde
-	;;
-"deploy "*)
-	sha=${SSH_ORIGINAL_COMMAND#deploy }
-	# antes de mexer em ~/pad; arquivo próprio, porque o deploy.sh tem a trava dele
-	exec 8>"$HOME/.pad-deploy-ssh.lock"
-	flock -n 8 || {
-		echo "outro deploy em curso" >&2
-		exit 1
-	}
-	# init repetido é inofensivo e recupera um repositório interrompido no meio
-	git init -q --bare "$REPO"
-	git -C "$REPO" fetch -q "$ORIGEM" +refs/heads/main:refs/heads/main
-	# só a ponta da main: o commit aprovado é o que sobe, e o argumento nunca escolhe outro código
-	if [ "$sha" != "$(git -C "$REPO" rev-parse refs/heads/main)" ]; then
-		echo "a main andou: aprove o deploy mais novo" >&2
-		exit 3
-	fi
-	# o tar não apaga o que já está em ~/pad: sem esta conferência, o deploy.sh antigo rodaria
-	git -C "$REPO" cat-file -e "$sha:deploy.sh" 2>/dev/null || {
-		echo "a main não tem mais o deploy.sh: o deploy é pelo Flux (README, Deploy)" >&2
-		exit 4
-	}
-	mkdir -p "$HOME/pad"
-	git -C "$REPO" archive "$sha" | tar x -C "$HOME/pad"
-	cd "$HOME/pad"
-	# em arquivo: o deploy continua mesmo se o ssh cair
-	rc=0
-	sh deploy.sh >"$HOME/pad-deploy.log" 2>&1 || rc=$?
-	tail -n 40 "$HOME/pad-deploy.log"
-	exit "$rc"
 	;;
 *)
 	echo "comando não permitido" >&2

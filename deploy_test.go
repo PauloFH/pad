@@ -9,19 +9,9 @@ import (
 	"testing"
 )
 
-// o comando forçado da chave de deploy: só as ações conhecidas, com o código vindo do repositório.
+// o comando forçado da chave de deploy: só as ações conhecidas, e todas só leem o cluster.
 func TestDeploySSH(t *testing.T) {
-	const ponta = "aaaabbbbccccdddd"
 	falsos := map[string]string{
-		"git": `#!/bin/sh
-echo "git $*" >>"$LOG"
-case "$*" in
-*fetch*) [ -z "${FALHA_FETCH:-}" ] || exit 1 ;;
-*rev-parse*) echo aaaabbbbccccdddd ;;
-*cat-file*) [ -z "${SEM_DEPLOY_SH:-}" ] ;;
-*archive*) tar cf - -C "$FONTE" . ;;
-esac
-`,
 		"curl": `#!/bin/sh
 n=$(cat "$HOME/curl-n" 2>/dev/null || echo 0)
 echo $((n + 1)) >"$HOME/curl-n"
@@ -51,13 +41,6 @@ esac
 	rodar := func(t *testing.T, comando string, env ...string) (saida, log string, err error) {
 		t.Helper()
 		dir := t.TempDir()
-		fonte := filepath.Join(dir, "fonte")
-		if err := os.Mkdir(fonte, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(fonte, "deploy.sh"), []byte("echo rodou-deploy; echo \"$PWD\"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		for nome, corpo := range falsos {
 			if err := os.WriteFile(filepath.Join(dir, nome), []byte(corpo), 0o755); err != nil {
 				t.Fatal(err)
@@ -65,7 +48,7 @@ esac
 		}
 		logPath := filepath.Join(dir, "log")
 		cmd := exec.Command("sh", "deploy-ssh.sh")
-		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "HOME="+dir, "LOG="+logPath, "FONTE="+fonte, "SSH_ORIGINAL_COMMAND="+comando)
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "HOME="+dir, "LOG="+logPath, "SSH_ORIGINAL_COMMAND="+comando)
 		cmd.Env = append(cmd.Env, env...)
 		b, err := cmd.CombinedOutput()
 		l, _ := os.ReadFile(logPath)
@@ -73,7 +56,7 @@ esac
 	}
 	digest := "sha256:" + strings.Repeat("ab", 32)
 	velho := "sha256:" + strings.Repeat("cd", 32)
-	for _, c := range []string{"", "id", "deploy", "deploy; id", "conferir && id", "conferir x", "sh -c deploy",
+	for _, c := range []string{"", "id", "deploy", "deploy; id", "deploy aaaabbbbccccdddd", "deploy $(id)", "conferir && id", "conferir x", "sh -c deploy",
 		"esperar", "esperar ", "esperar sha256:", "esperar " + digest[:70], "esperar " + digest + "0",
 		"esperar " + digest + "; id", "esperar " + digest + "\nid", "esperar $(id)", "esperar " + strings.ToUpper(digest),
 		"esperar sha512:" + strings.Repeat("ab", 32), "esperar  " + digest} {
@@ -81,30 +64,6 @@ esac
 		if err == nil || log != "" || !strings.Contains(saida, "não permitido") {
 			t.Errorf("comando %q: err %v, saída %q, log %q", c, err, saida, log)
 		}
-	}
-	// o argumento só é comparado com a ponta da main: nada diferente sobe, nem como injeção
-	for _, c := range []string{"deploy outro", "deploy " + ponta + "; id", "deploy $(id)"} {
-		saida, log, err := rodar(t, c)
-		if err == nil || strings.Contains(saida, "rodou-deploy") || strings.Contains(log, "archive") {
-			t.Errorf("comando %q: err %v, saída %q, log %q", c, err, saida, log)
-		}
-	}
-	saida, log, err := rodar(t, "deploy "+ponta)
-	if err != nil || !strings.Contains(saida, "rodou-deploy") || !strings.Contains(saida, "/pad") {
-		t.Fatalf("deploy: %v, %q", err, saida)
-	}
-	for _, p := range []string{"init", "fetch", "archive " + ponta} {
-		if !strings.Contains(log, p) {
-			t.Errorf("faltou git %s em:\n%s", p, log)
-		}
-	}
-	if saida, _, err := rodar(t, "deploy "+ponta, "FALHA_FETCH=1"); err == nil || strings.Contains(saida, "rodou-deploy") {
-		t.Errorf("deploy rodou com o fetch falhando: %v, %q", err, saida)
-	}
-	// depois do merge do GitOps a main não tem deploy.sh: o deploy antigo para antes de extrair
-	// (o tar não apagaria um deploy.sh velho em ~/pad)
-	if saida, log, err := rodar(t, "deploy "+ponta, "SEM_DEPLOY_SH=1"); err == nil || strings.Contains(saida, "rodou-deploy") || strings.Contains(log, "archive") || !strings.Contains(saida, "Flux") {
-		t.Errorf("deploy antigo rodou com a main sem deploy.sh: %v, %q, %q", err, saida, log)
 	}
 	if saida, _, err := rodar(t, "conferir"); err != nil {
 		t.Fatalf("conferir: %v, %q", err, saida)
@@ -191,12 +150,11 @@ esac
 exec sh -c "$*"
 `
 	const falsoGH = "#!/bin/sh\ncat >/dev/null\necho \"gh $*\" >>\"$LOG\"\n"
-	const falsoGit = "#!/bin/sh\nexit 0\n"
 
 	rodar := func(t *testing.T, semQuebraNoFim bool, env ...string) (saida, chaves, log string, err error) {
 		t.Helper()
 		dir := t.TempDir()
-		for nome, corpo := range map[string]string{"ssh": falsoSSH, "gh": falsoGH, "git": falsoGit} {
+		for nome, corpo := range map[string]string{"ssh": falsoSSH, "gh": falsoGH} {
 			if err := os.WriteFile(filepath.Join(dir, nome), []byte(corpo), 0o755); err != nil {
 				t.Fatal(err)
 			}
