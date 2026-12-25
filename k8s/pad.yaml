@@ -1,0 +1,98 @@
+# A carga do pad no cluster k3s: o Deployment e o Service. O Flux aplica esta pasta (k8s/, pelo
+# kustomization.yaml) com a conta pad/flux, que só mexe em deployments, services, configmaps, pvcs,
+# jobs e cronjobs do namespace pad.
+#
+# Como uma mudança vai ao ar:
+#   1. push na main; o CI testa e publica ghcr.io/paulofh/pad:<commit> para amd64 e arm64;
+#   2. o job deploy espera a aprovação no ambiente production do GitHub;
+#   3. aprovado, o CI grava o commit e o digest da imagem no k8s/kustomization.yaml, faz o commit
+#      "deploy: pad <sha7>" na main e avança o branch producao (só a pasta k8s/) com esse commit;
+#   4. o Flux (GitRepository e Kustomization pad/pad) segue o producao e aplica em até 1 min; o CI
+#      espera o pod novo rodar o digest e responder (deploy-ssh.sh esperar).
+# Um merge na main não muda o cluster: mudar este arquivo só vai ao ar com um deploy aprovado.
+# Rollback: git revert do commit "deploy: pad ..." na main e outro deploy aprovado, que põe no ar a
+# imagem que o kustomization.yaml volta a fixar (README, Deploy).
+# Não aplique este arquivo à mão: o Flux é o dono dele e desfaz a mudança feita só no cluster.
+#
+# O resto do namespace fica no infra-k3s/apps/pad/, aplicado pelo Flux como cluster-admin:
+#   pad-infra.yaml   Namespace (Pod Security "restricted"), as políticas pad-imagem-propria e
+#                    pad-deploy-so-imagem e a NetworkPolicy pad-so-pelo-proxy;
+#   deploy-rbac.yaml a conta pad-deploy, que o deploy-ssh.sh usa para o "esperar";
+#   gitops.yaml      a conta pad/flux, o GitRepository e a Kustomization.
+# A pad-imagem-propria só aceita imagens que comecem com "ghcr.io/paulofh/pad:": por isso o
+# kustomization.yaml grava tag e digest juntos (ghcr.io/paulofh/pad:<commit>@sha256:...).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pad
+  namespace: pad
+  labels: {app: pad}
+spec:
+  # Uma réplica: a edição ao vivo (hub do WebSocket e OT) fica na memória do processo. Recreate: o pod
+  # atual sai antes de o novo entrar; e o pad novo ainda espera a trava do banco que o anterior segura.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: pad}
+  template:
+    metadata:
+      labels: {app: pad}
+    spec:
+      # Sem disco próprio (tudo no banco/pg), o pad sobe em qualquer nó, arm64 ou amd64. Prefere os
+      # grandes; os micro (1 GB, com taint) ficam de reserva se os grandes caírem.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - {key: tamanho, operator: In, values: [grande]}
+      tolerations:
+        - {key: tamanho, operator: Equal, value: micro, effect: NoSchedule}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: pad
+          image: ghcr.io/paulofh/pad # commit e digest vêm do kustomization.yaml
+          env:
+            - {name: TZ, value: America/Sao_Paulo}
+            # abaixo do limite de memória: o coletor do Go não conhece o teto do contêiner
+            - {name: GOMEMLIMIT, value: 900MiB}
+            # postgres://pad:<senha>@10.43.100.30:5432/pad?sslmode=require, criado na VPS (README, Produção)
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: pad-banco, key: DATABASE_URL}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /_login, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            # o teto fica aqui: um abuso derruba só o pad, não o resto da VPS
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pad
+  namespace: pad
+spec:
+  type: ClusterIP
+  clusterIP: 10.43.100.10
+  selector: {app: pad}
+  ports:
+    - {name: http, port: 80, targetPort: http}
