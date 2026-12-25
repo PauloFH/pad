@@ -72,6 +72,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # o digest do índice multi-arquitetura, que o job deploy grava em k8s/kustomization.yaml
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       # num PR, o commit do próprio PR, não o merge sintético com a base: a tag é esse commit
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -84,7 +87,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       # o Go compila as duas arquiteturas na máquina do CI (Dockerfile), sem emulação
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -96,6 +100,11 @@ jobs:
             ${{ github.event_name == 'push' && 'ghcr.io/paulofh/pad:main' || '' }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
+  # Deploy pelo Flux (infra-k3s/apps/pad/gitops.yaml). O cluster segue o branch producao, que só tem a
+  # pasta k8s/, e só este job o avança, depois da aprovação: a aprovação vale para tudo que vai ao ar,
+  # imagem e manifest, e um merge na main não muda o cluster sozinho.
+  # O push com o GITHUB_TOKEN não dispara outro workflow (só workflow_dispatch e repository_dispatch
+  # disparariam), então o commit "deploy: pad ..." não roda o CI de novo.
   deploy:
     needs: [test, imagem]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -103,9 +112,78 @@ jobs:
     # espera a aprovação de quem está no Environment; só a main pode usá-lo
     environment: production
     concurrency: deploy-vpsarm
+    timeout-minutes: 15
+    # só este job escreve no repositório: o commit do digest na main e o branch producao
+    permissions:
+      contents: write
     env:
       SSH_TARGET: ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}
+      IMAGEM: ghcr.io/paulofh/pad
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - name: autor dos commits do deploy
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+      # O que foi aprovado é este commit. Três casos:
+      #   novo     a ponta da main é este commit: grava a imagem dele no k8s/kustomization.yaml;
+      #   fixado   idem, mas o commit só muda o k8s/kustomization.yaml (um rollback por git revert, ou
+      #            uma imagem fixada à mão): vai ao ar o que o arquivo fixa, sem regravar;
+      #   repetir  a ponta é o "deploy: pad <este commit>" que uma execução anterior deste job gravou
+      #            (re-run depois de falhar no producao ou no esperar): segue dele.
+      # Fora disso a main andou durante a espera, e quem vale é a execução mais nova.
+      - name: a main ainda é o commit aprovado
+        id: alvo
+        run: |
+          set -eu
+          git fetch -q origin main
+          ponta=$(git rev-parse origin/main)
+          so_kustomization() { [ "$(git diff --name-only "$1^" "$1")" = k8s/kustomization.yaml ]; }
+          if [ "$ponta" = "$GITHUB_SHA" ]; then
+            if so_kustomization "$GITHUB_SHA"; then modo=fixado; else modo=novo; fi
+          elif [ "$(git rev-parse "$ponta^")" = "$GITHUB_SHA" ] && so_kustomization "$ponta" &&
+            [ "$(git log -1 --format=%s "$ponta")" = "deploy: pad ${GITHUB_SHA::7}" ] &&
+            [ "$(git log -1 --format=%an "$ponta")" = 'github-actions[bot]' ]; then
+            modo=repetir
+            git checkout -q "$ponta"
+          else
+            echo "::error::a main andou: aprove o deploy mais novo"
+            exit 3
+          fi
+          echo "modo: $modo"
+          echo "modo=$modo" >>"$GITHUB_OUTPUT"
+      # A imagem que vai ao ar e o digest do índice multi-arquitetura, com amd64 e arm64. No modo novo,
+      # o digest da tag do commit tem de ser o que o job imagem publicou.
+      - name: digest da imagem
+        id: imagem
+        env:
+          MODO: ${{ steps.alvo.outputs.modo }}
+          DIGEST_BUILD: ${{ needs.imagem.outputs.digest }}
+        run: |
+          set -eu
+          if [ "$MODO" = novo ]; then
+            tag=$GITHUB_SHA
+            digest=$(docker buildx imagetools inspect "$IMAGEM:$tag" --format '{{.Manifest.Digest}}')
+            if [ -n "$DIGEST_BUILD" ] && [ "$digest" != "$DIGEST_BUILD" ]; then
+              echo "::error::a tag $tag aponta para $digest, mas o job imagem publicou $DIGEST_BUILD"
+              exit 1
+            fi
+          else
+            tag=$(yq '.images[] | select(.name == strenv(IMAGEM)) | .newTag // ""' k8s/kustomization.yaml)
+            digest=$(yq '.images[] | select(.name == strenv(IMAGEM)) | .digest // ""' k8s/kustomization.yaml)
+            [ -n "$tag" ] || { echo "::error::k8s/kustomization.yaml não fixa a tag de $IMAGEM"; exit 1; }
+            # um arquivo de antes do primeiro deploy pelo Flux só tem a tag
+            [ -n "$digest" ] || digest=$(docker buildx imagetools inspect "$IMAGEM:$tag" --format '{{.Manifest.Digest}}')
+          fi
+          case "$digest" in sha256:*) ;; *) echo "::error::digest inválido: $digest"; exit 1 ;; esac
+          plataformas=$(docker buildx imagetools inspect --raw "$IMAGEM@$digest" | jq -r '.manifests[].platform | "\(.os)/\(.architecture)"')
+          for p in linux/amd64 linux/arm64; do
+            printf '%s\n' "$plataformas" | grep -qx "$p" || { echo "::error::a imagem $digest não tem $p"; exit 1; }
+          done
+          echo "vai ao ar: $IMAGEM:$tag@$digest"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - name: chave ssh
         env:
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
@@ -115,8 +193,45 @@ jobs:
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_ed25519
           printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/id_ed25519
-      # a chave é restrita a estas duas ações (deploy-ssh.sh): o código vem da main, não deste job
-      - name: build e subida na vpsarm
-        run: ssh -o ServerAliveInterval=30 "$SSH_TARGET" "deploy $GITHUB_SHA"
-      - name: conferir que responde pelo Traefik
-        run: ssh "$SSH_TARGET" conferir
+      # Sem --force: se a main andou desde a conferência, o push é recusado e nada vai ao ar (não há
+      # rebase de código que ninguém aprovou).
+      - name: grava o digest na main
+        if: steps.alvo.outputs.modo == 'novo'
+        env:
+          DIGEST: ${{ steps.imagem.outputs.digest }}
+        run: |
+          set -eu
+          yq -i '(.images[] | select(.name == strenv(IMAGEM)) | .newTag) = strenv(GITHUB_SHA) |
+            (.images[] | select(.name == strenv(IMAGEM)) | .digest) = strenv(DIGEST)' k8s/kustomization.yaml
+          gravado=$(yq '.images[] | select(.name == strenv(IMAGEM)) | .newTag + "@" + .digest' k8s/kustomization.yaml)
+          [ "$gravado" = "$GITHUB_SHA@$DIGEST" ] || { echo "::error::k8s/kustomization.yaml ficou com $gravado"; exit 1; }
+          git diff -- k8s/kustomization.yaml
+          git commit -q -m "deploy: pad ${GITHUB_SHA::7}" -- k8s/kustomization.yaml
+          git push origin HEAD:refs/heads/main
+      # O producao recebe só a pasta k8s/ do commit (o Flux não lê o resto) e anda só em fast-forward:
+      # cada deploy é um commit novo sobre a ponta dele. Sem o resto da main, o avanço nunca leva os
+      # arquivos de .github/workflows, que o GITHUB_TOKEN não pode criar nem mudar num branch.
+      - name: avança o producao
+        run: |
+          set -eu
+          arvore=$(printf '040000 tree %s\tk8s\n' "$(git rev-parse HEAD:k8s)" | git mktree)
+          msg="deploy: pad ${GITHUB_SHA::7} (k8s/ de main $(git rev-parse --short HEAD))"
+          if git ls-remote --exit-code origin refs/heads/producao >/dev/null; then
+            git fetch -q origin producao
+            pai=$(git rev-parse FETCH_HEAD)
+            if [ "$(git rev-parse "$pai^{tree}")" = "$arvore" ]; then
+              echo "o producao já tem este k8s/"
+              exit 0
+            fi
+            novo=$(git commit-tree "$arvore" -p "$pai" -m "$msg")
+          else
+            # na primeira vez o push cria o branch
+            novo=$(git commit-tree "$arvore" -m "$msg")
+          fi
+          git push origin "$novo:refs/heads/producao"
+      # a chave é restrita às ações do deploy-ssh.sh e só lê o cluster: até 5 min para o Flux aplicar,
+      # o rollout terminar e o pad responder pelo endereço público
+      - name: espera o Flux aplicar e o pad responder
+        env:
+          DIGEST: ${{ steps.imagem.outputs.digest }}
+        run: ssh -o ServerAliveInterval=30 "$SSH_TARGET" "esperar $DIGEST"
