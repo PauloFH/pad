@@ -132,7 +132,7 @@ Um merge na `main` não muda o cluster: mudar qualquer coisa em `k8s/` só vai a
 
 O `ruleset` `proteger-main` impede force-push e apagar a `main`.
 
-A chave SSH do CI fica no Environment e é restrita no `authorized_keys` da VPS (`restrict,command=".../pad-deploy-ssh.sh"`): ela só pede `esperar <digest>` e `conferir`, que só leem o cluster com a conta `pad-deploy`, e não executa mais nada. A ação `deploy <commit>` do deploy antigo (`kubectl set image`) ainda está no script, só para a transição, e recusa a `main` sem `deploy.sh`.
+A chave SSH do CI fica no Environment e é restrita no `authorized_keys` da VPS (`restrict,command=".../pad-deploy-ssh.sh"`): ela só pede `esperar <digest>` e `conferir`, que só leem o cluster com a conta `pad-deploy`, e não executa mais nada. A conta `pad-deploy` também só lê: não altera o Deployment, quem aplica é o Flux.
 
 O `~/pad-deploy-ssh.sh` da VPS é uma cópia do `deploy-ssh.sh` e não é atualizado pelo deploy, de propósito: ao mudar o arquivo aqui, copie-o de novo à mão. Para criar ou trocar a chave, use o `instalar-chave-deploy.sh`, que não remove a anterior.
 
